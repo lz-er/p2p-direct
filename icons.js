@@ -51,6 +51,8 @@ const ICON_PATHS = {
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M10 21h4"/>',
   bolt: '<polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"/>',
   lamp: '<path d="M9 18h6"/><path d="M10 22h4"/><path d="M8.5 14.5C7 13 6 11.2 6 9a6 6 0 1 1 12 0c0 2.2-1 4-2.5 5.5L15 18H9l-.5-3.5z"/>',
+  ai: '<polygon points="12 2 14.8 9.2 22 12 14.8 14.8 12 22 9.2 14.8 2 12 9.2 9.2"/>',
+  pin: '<line x1="12" y1="16" x2="12" y2="22"/><polygon points="8 3 16 3 15 9 18 12 18 15 6 15 6 12 9 9"/>',
 };
 
 const EMOJI_TO_ICON_PREFIX = [

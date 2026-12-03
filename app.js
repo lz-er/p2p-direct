@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v43";
+export const APP_VERSION = "v44";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -1141,6 +1141,10 @@ const TRASH_SVG =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><line x1="10" y1="11" x2="10" y2="16"/><line x1="14" y1="11" x2="14" y2="16"/></svg>';
 const PENCIL_SVG =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+const PIN_SVG =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><line x1="12" y1="16" x2="12" y2="22"/><polygon points="8 3 16 3 15 9 18 12 18 15 6 15 6 12 9 9"/></svg>';
+const MIC_OFF_TINY_SVG =
+  '<svg class="tile-muted-mic-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><line x1="2" y1="2" x2="22" y2="22"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/></svg>';
 
 function messageEditRev(m) {
   if (!m || !m.updatedLamport) return "0";
@@ -1273,7 +1277,10 @@ export function sanitizeBotVoiceControls(rawVc) {
   const explicitStatusIcon =
     typeof rawVc.statusIcon === "string" ? rawVc.statusIcon.trim().toLowerCase() : "";
   const resolvedStatus = resolveIconAndText(rawStatus, explicitStatusIcon);
-  const status = resolvedStatus.text.slice(0, 48).trim();
+  const rawResolvedStatus = resolvedStatus.text.slice(0, 48).trim();
+  const status = /^waiting\s+ha$/i.test(rawResolvedStatus)
+    ? "Offline"
+    : rawResolvedStatus.replace(/\bHome\s+Assistant\b/gi, "AI");
   const statusIcon =
     status && resolvedStatus.icon && hasIcon(resolvedStatus.icon) ? resolvedStatus.icon : "";
 
@@ -2449,6 +2456,7 @@ export function formatChatTextPayload(text) {
 
 const TRANSIENT_WAKE_STATUSES = new Set([
   "waiting ha",
+  "offline",
   "listening...",
   "thinking...",
   "speaking",
@@ -2457,9 +2465,218 @@ const TRANSIENT_WAKE_STATUSES = new Set([
   "wake ready",
 ]);
 
+function normalizeAiLabelText(raw, fallback = "AI") {
+  const clean = stripBotEmojis(String(raw ?? "")).trim();
+  if (!clean) return fallback;
+  if (/^(home\s+assistant|assist)$/i.test(clean)) return "AI";
+  return clean.replace(/\bhome\s+assistant\b/gi, "AI");
+}
+
+/**
+ * Returns true if a bot card payload belongs to an AI voice/chat assistant bot.
+ */
+export function isAssistantBotCard(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const card =
+    payload.card && typeof payload.card === "object" && !Array.isArray(payload.card)
+      ? payload.card
+      : payload;
+  if (card.assistantMeta && typeof card.assistantMeta === "object" && !Array.isArray(card.assistantMeta)) {
+    return true;
+  }
+  const rawVc =
+    card.voiceControls && typeof card.voiceControls === "object" && !Array.isArray(card.voiceControls)
+      ? card.voiceControls
+      : null;
+  if (
+    rawVc &&
+    Array.isArray(rawVc.buttons) &&
+    rawVc.buttons.some((b) => String(b?.id || b?.actionId || "").trim().toLowerCase() === "ha:listen")
+  ) {
+    return true;
+  }
+  if (typeof card.subtitle === "string" && /home\s+assistant|ai\s+voice/i.test(card.subtitle)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes AI assistant bot cards (including legacy v36-v43 Home Assistant cards) so
+ * no Home Assistant / Wyoming / Assist wording or in-card Ask input appears in chat.
+ */
+export function normalizeAssistantCardPayload(payload) {
+  if (!isAssistantBotCard(payload)) return payload;
+  const next = { ...payload };
+  if (typeof next.title === "string") {
+    next.title = normalizeAiLabelText(next.title, "AI");
+  }
+  if (typeof next.subtitle === "string" && /home\s+assistant/i.test(next.subtitle)) {
+    next.subtitle = "AI VOICE";
+  }
+  if (typeof next.text === "string" && /home\s+assistant/i.test(next.text)) {
+    next.text = next.text.replace(/\bHome\s+Assistant\b/gi, "AI");
+  }
+  if (next.icon === "home") {
+    next.icon = "ai";
+  }
+  if (typeof next.badge === "string" && /^waiting\s+ha$/i.test(next.badge.trim())) {
+    next.badge = "OFFLINE";
+  }
+  if (next.assistantMeta && typeof next.assistantMeta === "object" && !Array.isArray(next.assistantMeta)) {
+    const am = { ...next.assistantMeta };
+    if (typeof am.pipelineName === "string") {
+      am.pipelineName = normalizeAiLabelText(am.pipelineName, "");
+    }
+    if (typeof am.name === "string") {
+      am.name = normalizeAiLabelText(am.name, "AI");
+    }
+    next.assistantMeta = am;
+  }
+  if (typeof next.footer === "string") {
+    next.footer = next.footer
+      .replace(/^Wyoming\s*:\s*\d+\s*·\s*/i, "")
+      .replace(/\bHome\s+Assistant\b/gi, "AI")
+      .trim();
+  }
+  if (next.voiceControls && typeof next.voiceControls === "object") {
+    const vc = { ...next.voiceControls };
+    if (typeof vc.status === "string" && /^waiting\s+ha$/i.test(vc.status.trim())) {
+      vc.status = "Offline";
+    }
+    next.voiceControls = vc;
+  }
+  if (Array.isArray(next.blocks)) {
+    next.blocks = next.blocks
+      .filter((blk) => {
+        if (!blk || typeof blk !== "object") return false;
+        if (blk.type === "input") {
+          const bid = String(blk.id || blk.actionId || "").trim().toLowerCase();
+          if (bid === "ha:ask_input") return false;
+        }
+        return true;
+      })
+      .map((blk) => {
+        if (blk.type === "stats" && Array.isArray(blk.items)) {
+          return {
+            ...blk,
+            items: blk.items.map((it) =>
+              it && typeof it === "object" && /^satellite$/i.test(String(it.label || "").trim())
+                ? { ...it, label: "Status" }
+                : it
+            ),
+          };
+        }
+        if (blk.type === "callout" && /^last\s+exchange$/i.test(String(blk.title || "").trim())) {
+          return { ...blk, icon: blk.icon === "mic" ? "ai" : blk.icon };
+        }
+        return blk;
+      });
+  }
+  return next;
+}
+
+/**
+ * Parses a "Last Exchange" callout block into structured `{ speaker, prompt, responder, response }`
+ * supporting both structured `blk.exchange` (v44+) and legacy single-string callouts (v36-v43).
+ */
+export function parseLastExchangeBlock(blk) {
+  if (!blk || typeof blk !== "object") return null;
+  if (blk.exchange && typeof blk.exchange === "object" && !Array.isArray(blk.exchange)) {
+    const speaker = stripBotEmojis(String(blk.exchange.speaker || "User")).trim() || "User";
+    const prompt = String(blk.exchange.prompt || "").trim();
+    const responder = normalizeAiLabelText(blk.exchange.responder || "AI", "AI");
+    const response = String(blk.exchange.response || "").trim();
+    if (!prompt && !response) return null;
+    return { speaker, prompt, responder, response };
+  }
+  const title = stripBotEmojis(String(blk.title || "")).trim();
+  if (!/^last\s+exchange$/i.test(title) || typeof blk.text !== "string") return null;
+
+  const raw = blk.text.trim();
+  if (!raw) return null;
+
+  // Match `**Speaker:** <prompt>` and/or `**Assist|AI:** <response>` separated by newline or space
+  const responderRe = /(?:^|\n|\s+)\*\*(Assist|AI|Home Assistant):\*\*\s*([\s\S]*)$/i;
+  const respMatch = raw.match(responderRe);
+  let beforeResp = raw;
+  let responder = "AI";
+  let response = "";
+  if (respMatch) {
+    beforeResp = raw.slice(0, respMatch.index).trim();
+    responder = normalizeAiLabelText(respMatch[1], "AI");
+    response = (respMatch[2] || "").trim();
+  }
+
+  let speaker = "User";
+  let prompt = "";
+  if (beforeResp) {
+    const reqMatch = beforeResp.match(/^\*\*([^*\n:]{1,40}):\*\*\s*([\s\S]*)$/);
+    if (reqMatch) {
+      speaker = stripBotEmojis(reqMatch[1]).trim() || "User";
+      prompt = (reqMatch[2] || "").trim();
+    } else {
+      prompt = beforeResp;
+    }
+  }
+  if (!prompt && !response) return null;
+  return { speaker, prompt, responder, response };
+}
+
+/**
+ * Returns true if a chat/bot message belongs to the AI assistant view (bot card, /ai prompts,
+ * or AI responses).
+ */
+export function isAiRelatedMessage(m, assistantPeerId = "") {
+  if (!m || typeof m !== "object" || m.deleted) return false;
+  if (m.type === "bot" || m.type === "bot_message") {
+    if (assistantPeerId && m.author === assistantPeerId) return true;
+    return isAssistantBotCard(m.payload);
+  }
+  if (m.type === "chat" && m.payload && typeof m.payload === "object") {
+    if (m.payload.assistant || (m.payload.replyTo && m.payload.replyTo.pipeline)) return true;
+    if (assistantPeerId && m.author === assistantPeerId) return true;
+    if (typeof m.payload.text === "string" && parseChatCommandPrefix(m.payload.text)) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the user prompt text to repeat inside an AI chat reply message.
+ * Uses `replyTo.prompt` when present (v44+ bot), or falls back to locating the most recent
+ * matching `/ai` prompt message before `replyMsgId` in `messages` (legacy v36-v43 bot).
+ */
+export function findPromptForAssistantReply(messages, replyMsgId, replyTo) {
+  if (replyTo && typeof replyTo.prompt === "string" && replyTo.prompt.trim()) {
+    return replyTo.prompt.trim();
+  }
+  if (!Array.isArray(messages) || messages.length === 0) return "";
+  let endIdx = messages.length - 1;
+  if (replyMsgId) {
+    const idx = messages.findIndex((m) => m && m.id === replyMsgId);
+    if (idx >= 0) endIdx = idx - 1;
+  }
+  const targetName = String(replyTo?.toName || "").trim().toLowerCase();
+  let fallbackPrompt = "";
+  const minIdx = Math.max(0, endIdx - 25);
+  for (let i = endIdx; i >= minIdx; i--) {
+    const m = messages[i];
+    if (!m || m.type !== "chat" || typeof m.payload?.text !== "string") continue;
+    if (m.payload.assistant) continue;
+    const parsed = parseChatCommandPrefix(m.payload.text);
+    if (!parsed || !parsed.isAssistantPrompt || !parsed.rest) continue;
+    if (!fallbackPrompt) fallbackPrompt = parsed.rest;
+    const authorLow = String(m.authorName || "").trim().toLowerCase();
+    if (!targetName || authorLow === targetName) {
+      return parsed.rest;
+    }
+  }
+  return fallbackPrompt;
+}
+
 /**
  * Inspects connected peers and latest non-deleted bot cards to detect an active room
- * assistant bot (via `card.assistantMeta` or `ha:listen` in `card.voiceControls`).
+ * AI bot (via `card.assistantMeta` or `ha:listen` in `card.voiceControls`).
  */
 export function detectRoomAssistant(messages, peers) {
   if (!Array.isArray(messages) || messages.length === 0) return null;
@@ -2527,18 +2744,15 @@ export function detectRoomAssistant(messages, peers) {
     seenAuthors.add(peerId);
 
     const peerInfo = peerById.get(peerId) || null;
-    const name =
-      stripBotEmojis(
-        (peerInfo && peerInfo.authorName) ||
-          (typeof card.title === "string" && card.title) ||
-          m.authorName ||
-          "Home Assistant"
-      )
-        .slice(0, 40)
-        .trim() || "Home Assistant";
+    const rawName =
+      (peerInfo && peerInfo.authorName) ||
+      (typeof card.title === "string" && card.title) ||
+      m.authorName ||
+      "AI";
+    const name = normalizeAiLabelText(rawName, "AI").slice(0, 40).trim() || "AI";
 
     const pipelineName = meta && typeof meta.pipelineName === "string"
-      ? stripBotEmojis(meta.pipelineName).slice(0, 40).trim()
+      ? normalizeAiLabelText(meta.pipelineName, "").slice(0, 40).trim()
       : "";
 
     let wakeWordLabel =
@@ -2563,6 +2777,7 @@ export function detectRoomAssistant(messages, peers) {
 
     return {
       peerId,
+      msgId: m.id || "",
       name,
       pipelineName,
       wakeWordLabel,
@@ -2608,16 +2823,17 @@ export function getSlashCommandSuggestions(
   const candidates = [];
 
   if (assistant && typeof assistant === "object") {
-    const name = stripBotEmojis(assistant.name || "Assistant").trim() || "Assistant";
-    const pipe = stripBotEmojis(assistant.pipelineName || "").trim();
-    const pipeSuffix = pipe ? ` (${pipe})` : "";
+    const name = normalizeAiLabelText(assistant.name || "AI", "AI").trim() || "AI";
+    const pipe = normalizeAiLabelText(assistant.pipelineName || "", "").trim();
+    const pipeSuffix = pipe && pipe.toLowerCase() !== name.toLowerCase() ? ` (${pipe})` : "";
     candidates.push(
       {
         command: "/ai ",
         label: "/ai <message>",
         desc: `Ask ${name}${pipeSuffix} — answers in voice + chat`,
         submit: false,
-        icon: "home",
+        enterAgentMode: true,
+        icon: "ai",
         keywords: ["/ai", "/assist", "/ha"],
       },
       {
@@ -2658,12 +2874,13 @@ export function getSlashCommandSuggestions(
         item.keywords.some((kw) => kw.startsWith(q))
       );
     })
-    .map(({ command, label, desc, submit, icon }) => ({
+    .map(({ command, label, desc, submit, icon, enterAgentMode }) => ({
       command,
       label,
       desc,
       submit,
       icon,
+      ...(enterAgentMode ? { enterAgentMode: true } : {}),
     }));
 }
 
@@ -3317,6 +3534,7 @@ export class P2PDirectApp {
       inVoice: false,
       muted: false,
       deafened: false,
+      mutedBeforeDeafen: false,
       listenOnly: false,
       opusSupported: false,
       opusUseRichConfig: false,
@@ -3399,6 +3617,10 @@ export class P2PDirectApp {
     this.slashMenuIndex = 0;
     this._slashMenuItems = [];
     this._detectedAssistant = null;
+    this.chatFilter = "all"; // "all" | "ai" | "pinned"
+    this.pinnedMessageIds = new Set();
+    this.pinnedBarCollapsed = false;
+    this._lastPinnedSig = "";
     this._seenTriggerMsgIds = new Set();
     this.el = {};
   }
@@ -3635,6 +3857,12 @@ export class P2PDirectApp {
       "btn-wf-post-now",
       "btn-wf-jump-msg",
       "setting-wf-note",
+      "btn-chat-ai-filter",
+      "btn-chat-pinned-filter",
+      "chat-pinned-bar",
+      "chat-pinned-count",
+      "btn-chat-pinned-toggle",
+      "chat-pinned-list",
       "btn-chat-warframe-jump",
       "chat-bot-pills",
       "adv-wf-status-text",
@@ -4868,6 +5096,23 @@ export class P2PDirectApp {
       }
     });
 
+    if (this.el["btn-chat-ai-filter"]) {
+      this.el["btn-chat-ai-filter"].addEventListener("click", () => {
+        this.setChatFilter("ai");
+      });
+    }
+    if (this.el["btn-chat-pinned-filter"]) {
+      this.el["btn-chat-pinned-filter"].addEventListener("click", () => {
+        this.setChatFilter("pinned");
+      });
+    }
+    if (this.el["btn-chat-pinned-toggle"]) {
+      this.el["btn-chat-pinned-toggle"].addEventListener("click", () => {
+        this.pinnedBarCollapsed = !this.pinnedBarCollapsed;
+        this._lastPinnedSig = "";
+        this.renderPinnedMessagesBar();
+      });
+    }
     if (this.el["btn-composer-ai"]) {
       this.el["btn-composer-ai"].addEventListener("click", () => {
         this.setComposerAgentMode(!this.composerAgentMode, { focus: true });
@@ -4890,6 +5135,9 @@ export class P2PDirectApp {
     }
     if (this.el["chat-text-input"]) {
       this.el["chat-text-input"].addEventListener("input", () => {
+        if (this.tryAutoActivateAgentModeFromInput()) {
+          return;
+        }
         this.renderSlashMenu();
       });
       this.el["chat-text-input"].addEventListener("blur", () => {
@@ -4942,6 +5190,18 @@ export class P2PDirectApp {
       ev.preventDefault();
       this.closeSlashMenu();
       let text = this.el["chat-text-input"].value.trim();
+      const hasMediaPending = this.pendingImages.length > 0;
+      if (
+        !this.composerAgentMode &&
+        !hasMediaPending &&
+        /^\/(ai|assist|ha)$/i.test(text) &&
+        (this._detectedAssistant ||
+          detectRoomAssistant(this._getMessagesForVoiceControls(), this.status?.peers || []))
+      ) {
+        this.el["chat-text-input"].value = "";
+        this.setComposerAgentMode(true, { focus: true });
+        return;
+      }
       if (this.composerAgentMode && text && !/^[/!]/.test(text)) {
         text = `/ai ${text}`;
       }
@@ -9511,6 +9771,9 @@ export class P2PDirectApp {
       relay: effectiveRelay || null,
       encrypted: Boolean(encoded.encrypted),
     };
+    this.chatFilter = "all";
+    this.pinnedBarCollapsed = false;
+    this._loadSessionPinnedMessages();
     this.profile.room = displayName;
     this._recordLastJoinedRoom(this.activeRoom);
 
@@ -9560,6 +9823,10 @@ export class P2PDirectApp {
     this._lastRoomTimersSig = "";
     this.composerAgentMode = false;
     this._detectedAssistant = null;
+    this.chatFilter = "all";
+    this.pinnedMessageIds.clear();
+    this.pinnedBarCollapsed = false;
+    this._lastPinnedSig = "";
     this._resetPeerPresenceSoundState();
     this.closeSlashMenu();
     this.warframeBot.dismissedInRoomTopic = null;
@@ -9960,6 +10227,11 @@ export class P2PDirectApp {
       if (this.el["btn-toggle-raw"]) {
         this.el["btn-toggle-raw"].textContent = "Raw JSON";
       }
+      this.renderLog();
+    }
+    if (this.chatFilter !== "all") {
+      this.chatFilter = "all";
+      this.renderChatFilterPills();
       this.renderLog();
     }
     const feed = this.el["log-feed"];
@@ -11420,6 +11692,11 @@ export class P2PDirectApp {
       if (this.el["btn-toggle-raw"]) {
         this.el["btn-toggle-raw"].textContent = "Raw JSON";
       }
+      this.renderLog();
+    }
+    if (this.chatFilter !== "all") {
+      this.chatFilter = "all";
+      this.renderChatFilterPills();
       this.renderLog();
     }
     const feed = this.el["log-feed"];
@@ -16963,6 +17240,14 @@ export class P2PDirectApp {
       return;
     }
     this.voice.muted = !this.voice.muted;
+    if (!this.voice.muted && this.voice.deafened) {
+      // Unmuting your mic while deafened brings you back into the call automatically
+      this.voice.deafened = false;
+      this.voice.mutedBeforeDeafen = false;
+      if (this.voice.masterGain) {
+        this.voice.masterGain.gain.value = this.audioSettings.outputGain / 100;
+      }
+    }
     if (this.voice.micStream) {
       for (const track of this.voice.micStream.getAudioTracks()) {
         track.enabled = !this.voice.muted;
@@ -16972,13 +17257,15 @@ export class P2PDirectApp {
       this.voice.localRms = 0;
       this.voice.localSmoothLevel = 0;
     }
-    const res = this.wasm.call({
-      cmd: "set_voice_state",
-      inVoice: true,
-      muted: this.voice.muted,
-    });
-    this.status = res.status;
-    this.executeActions(res.actions);
+    if (this.wasm) {
+      const res = this.wasm.call({
+        cmd: "set_voice_state",
+        inVoice: true,
+        muted: this.voice.muted,
+      });
+      this.status = res.status;
+      this.executeActions(res.actions);
+    }
     this.renderVoicePanel(true);
     this.renderHeader();
     this.updateVoiceMeters();
@@ -16987,11 +17274,25 @@ export class P2PDirectApp {
 
   toggleVoiceDeafen() {
     if (!this.voice.inVoice) return;
-    this.voice.deafened = !this.voice.deafened;
+    const nextDeafened = !this.voice.deafened;
+    this.voice.deafened = nextDeafened;
     if (this.voice.masterGain) {
-      this.voice.masterGain.gain.value = this.voice.deafened ? 0 : this.audioSettings.outputGain / 100;
+      this.voice.masterGain.gain.value = nextDeafened ? 0 : this.audioSettings.outputGain / 100;
     }
-    if (this.voice.deafened) {
+    let muteChanged = false;
+    if (nextDeafened) {
+      this.voice.mutedBeforeDeafen = Boolean(this.voice.muted);
+      if (!this.voice.listenOnly && !this.voice.muted) {
+        this.voice.muted = true;
+        muteChanged = true;
+        if (this.voice.micStream) {
+          for (const track of this.voice.micStream.getAudioTracks()) {
+            track.enabled = false;
+          }
+        }
+        this.voice.localRms = 0;
+        this.voice.localSmoothLevel = 0;
+      }
       for (const mixer of this.voice.peerMixers.values()) {
         if (mixer.playbackNode) {
           try {
@@ -17001,8 +17302,29 @@ export class P2PDirectApp {
           }
         }
       }
+    } else {
+      if (!this.voice.listenOnly && !this.voice.mutedBeforeDeafen && this.voice.muted) {
+        this.voice.muted = false;
+        muteChanged = true;
+        if (this.voice.micStream) {
+          for (const track of this.voice.micStream.getAudioTracks()) {
+            track.enabled = true;
+          }
+        }
+      }
+      this.voice.mutedBeforeDeafen = false;
+    }
+    if (muteChanged && this.wasm) {
+      const res = this.wasm.call({
+        cmd: "set_voice_state",
+        inVoice: true,
+        muted: this.voice.muted,
+      });
+      this.status = res.status;
+      this.executeActions(res.actions);
     }
     this.renderVoicePanel(true);
+    this.renderHeader();
     this.updateVoiceMeters();
     this.uiSounds?.play(this.voice.deafened ? "deafen" : "undeafen");
   }
@@ -17101,6 +17423,7 @@ export class P2PDirectApp {
     this.voice.inVoice = false;
     this.voice.muted = false;
     this.voice.deafened = false;
+    this.voice.mutedBeforeDeafen = false;
     this.voice.listenOnly = false;
     this.voice.localRms = 0;
     this.voice.rawMicRms = 0;
@@ -17211,14 +17534,17 @@ export class P2PDirectApp {
         : this.voice.localSmoothLevel * 0.72 + localTarget * 0.28;
     if (this.voice.localSmoothLevel < 0.015) this.voice.localSmoothLevel = 0;
 
-    const selfDefault = this.voice.listenOnly
-      ? "Listen-Only"
-      : this.voice.muted
-        ? "Muted"
-        : "Live";
+    const selfDefault = this.voice.deafened
+      ? "Deafened"
+      : this.voice.listenOnly
+        ? "Listen-Only"
+        : this.voice.muted
+          ? "Muted"
+          : "Live";
     this._applySpeakerVisualizer("self", this.voice.localSmoothLevel, selfDefault, phase);
 
     // Remote speaker smoothing & live visualizer update
+    // Always preserve each remote peer's actual Muted / Local Mute / Live / Speaking state even while you are deafened
     const peers = this.status?.peers;
     if (peers) {
       for (let i = 0; i < peers.length; i++) {
@@ -17226,7 +17552,7 @@ export class P2PDirectApp {
         if (!p.inVoice) continue;
         const mixer = this.voice.peerMixers.get(p.peerId);
         const localMuted = Boolean(mixer && mixer.muted);
-        const peerSilenced = this.voice.deafened || localMuted || Boolean(p.voiceMuted);
+        const peerSilenced = localMuted || Boolean(p.voiceMuted);
         const fresh = !peerSilenced && mixer && now - mixer.lastAudioAt < 340;
         const target = fresh ? rmsToLevel(mixer.rms) : 0;
         if (mixer) {
@@ -17238,10 +17564,10 @@ export class P2PDirectApp {
           if (mixer.smoothLevel < 0.015) mixer.smoothLevel = 0;
         }
         const level = peerSilenced ? 0 : mixer ? mixer.smoothLevel : 0;
-        const defaultState = this.voice.deafened
-          ? "Deafened"
-          : p.voiceMuted || localMuted
-            ? "Muted"
+        const defaultState = p.voiceMuted
+          ? "Muted"
+          : localMuted
+            ? "Local Mute"
             : "Live";
         this._applySpeakerVisualizer(p.peerId, level, defaultState, phase + p.peerId.charCodeAt(2));
       }
@@ -18826,7 +19152,7 @@ export class P2PDirectApp {
         if (vc && vc.activity === "thinking") {
           const isDetected = assistant && assistant.peerId === p.peerId;
           thinkingBot = {
-            name: stripBotEmojis(p.authorName || (isDetected ? assistant.name : "Assistant")).trim() || "Assistant",
+            name: normalizeAiLabelText(p.authorName || (isDetected ? assistant.name : "AI"), "AI").trim() || "AI",
             pipelineName: isDetected ? assistant.pipelineName : "",
           };
           break;
@@ -18864,6 +19190,33 @@ export class P2PDirectApp {
     if (focus && this.el?.["chat-text-input"] && typeof this.el["chat-text-input"].focus === "function") {
       this.el["chat-text-input"].focus();
     }
+  }
+
+  /**
+   * Automatically activates `/ai` composer mode as soon as the user types `/ai ` (or pastes `/ai <msg>`)
+   * in the chat input, matching clicking the `/ai` badge.
+   */
+  tryAutoActivateAgentModeFromInput() {
+    const input = this.el?.["chat-text-input"];
+    if (!input || this.composerAgentMode) return false;
+    const raw = String(input.value ?? "");
+    const match = raw.match(/^\s*\/(ai|assist|ha)\s+([\s\S]*)$/i);
+    if (!match) return false;
+    const assistant =
+      this._detectedAssistant ||
+      detectRoomAssistant(this._getMessagesForVoiceControls(), this.status?.peers || []);
+    if (!assistant) return false;
+    const remainder = match[2] || "";
+    input.value = remainder;
+    this.setComposerAgentMode(true, { focus: true });
+    if (typeof input.setSelectionRange === "function") {
+      try {
+        input.setSelectionRange(remainder.length, remainder.length);
+      } catch {
+        // ignore
+      }
+    }
+    return true;
   }
 
   closeSlashMenu() {
@@ -18936,6 +19289,12 @@ export class P2PDirectApp {
     this.closeSlashMenu();
     if (!input) return;
 
+    if (item.enterAgentMode) {
+      input.value = "";
+      this.setComposerAgentMode(true, { focus: true });
+      return;
+    }
+
     input.value = item.command;
     if (item.submit && form) {
       if (typeof form.requestSubmit === "function") {
@@ -18954,6 +19313,307 @@ export class P2PDirectApp {
       } catch {
         // ignore
       }
+    }
+  }
+
+  _pinnedStorageKey() {
+    const scope = this.activeRoom?.topic || this.activeRoom?.name || "default";
+    return `p2p-direct-pinned-msgs-v1:${scope}`;
+  }
+
+  _loadSessionPinnedMessages() {
+    this.pinnedMessageIds = new Set();
+    this._lastPinnedSig = "";
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      const raw = sessionStorage.getItem(this._pinnedStorageKey());
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          if (typeof id === "string" && id.trim()) {
+            this.pinnedMessageIds.add(id);
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  _saveSessionPinnedMessages() {
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      const key = this._pinnedStorageKey();
+      const arr = Array.from(this.pinnedMessageIds);
+      if (arr.length === 0) {
+        sessionStorage.removeItem(key);
+      } else {
+        sessionStorage.setItem(key, JSON.stringify(arr));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  setChatFilter(filter) {
+    const normalized = filter === "ai" || filter === "pinned" ? filter : "all";
+    this.chatFilter = this.chatFilter === normalized ? "all" : normalized;
+    this.renderChatFilterPills();
+    this.renderLog();
+  }
+
+  togglePinMessage(msgId) {
+    const cleanId = String(msgId || "").trim();
+    if (!cleanId) return false;
+    let pinned;
+    if (this.pinnedMessageIds.has(cleanId)) {
+      this.pinnedMessageIds.delete(cleanId);
+      pinned = false;
+    } else {
+      this.pinnedMessageIds.add(cleanId);
+      pinned = true;
+    }
+    if (this.chatFilter === "pinned" && this.pinnedMessageIds.size === 0) {
+      this.chatFilter = "all";
+    }
+    this._saveSessionPinnedMessages();
+    this._lastPinnedSig = "";
+    this.renderChatFilterPills();
+    this.renderPinnedMessagesBar();
+    this.renderLog();
+    return pinned;
+  }
+
+  jumpToMessage(msgId) {
+    const cleanId = String(msgId || "").trim();
+    if (!cleanId) return false;
+    if (this.settingsOpen) {
+      this.toggleSettingsModal(false);
+    }
+    if (this.rawJsonMode) {
+      this.rawJsonMode = false;
+      if (this.el["btn-toggle-raw"]) {
+        this.el["btn-toggle-raw"].textContent = "Raw JSON";
+      }
+    }
+    const feed = this.el?.["log-feed"];
+    if (!feed) return false;
+    let targetEl = feed.querySelector(`.log-entry[data-msg-id="${CSS.escape(cleanId)}"]`);
+    if (!targetEl && this.chatFilter !== "all") {
+      this.chatFilter = "all";
+      this.renderChatFilterPills();
+      this.renderLog();
+      targetEl = feed.querySelector(`.log-entry[data-msg-id="${CSS.escape(cleanId)}"]`);
+    }
+    if (!targetEl) return false;
+    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    targetEl.classList.remove("is-wf-highlight");
+    void targetEl.offsetWidth;
+    targetEl.classList.add("is-wf-highlight");
+    setTimeout(() => {
+      if (targetEl.isConnected) targetEl.classList.remove("is-wf-highlight");
+    }, 1500);
+    return true;
+  }
+
+  _getValidPinnedMessages() {
+    if (!this.pinnedMessageIds || this.pinnedMessageIds.size === 0) return [];
+    const byId = new Map();
+    for (const m of this.logMessages) {
+      if (m && m.id && !m.deleted) byId.set(m.id, m);
+    }
+    const out = [];
+    let pruned = false;
+    for (const id of Array.from(this.pinnedMessageIds)) {
+      const msg = byId.get(id);
+      if (msg) {
+        out.push(msg);
+      } else if (this.logMessages.length > 0) {
+        this.pinnedMessageIds.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      this._saveSessionPinnedMessages();
+    }
+    return out;
+  }
+
+  renderChatFilterPills() {
+    const aiBtn = this.el?.["btn-chat-ai-filter"];
+    const pinnedBtn = this.el?.["btn-chat-pinned-filter"];
+    const assistant =
+      this._detectedAssistant ||
+      detectRoomAssistant(this._getMessagesForVoiceControls(), this.status?.peers || []);
+    const assistantPeerId = assistant?.peerId || "";
+
+    let aiCount = 0;
+    for (const m of this.logMessages) {
+      if (isAiRelatedMessage(m, assistantPeerId)) aiCount++;
+    }
+    const showAiPill = Boolean(assistant || aiCount > 0);
+    if (!showAiPill && this.chatFilter === "ai") {
+      this.chatFilter = "all";
+    }
+    if (aiBtn) {
+      aiBtn.classList.toggle("hidden", !showAiPill);
+      const aiActive = this.chatFilter === "ai";
+      aiBtn.classList.toggle("is-active", aiActive);
+      aiBtn.setAttribute("aria-pressed", aiActive ? "true" : "false");
+      const aiIcon = renderIconSvg("ai", { size: 11, className: "metro-icon" });
+      const countText = aiCount > 0 ? ` · ${aiCount}` : "";
+      aiBtn.innerHTML = `${aiIcon}<span>AI${countText}</span>`;
+      aiBtn.title = aiActive
+        ? "Showing AI messages — click to show all chat"
+        : "Filter chat to show AI card, /ai prompts, and AI responses";
+    }
+
+    const pinnedList = this._getValidPinnedMessages();
+    const showPinnedPill = pinnedList.length > 0;
+    if (!showPinnedPill && this.chatFilter === "pinned") {
+      this.chatFilter = "all";
+    }
+    if (pinnedBtn) {
+      pinnedBtn.classList.toggle("hidden", !showPinnedPill);
+      const pinActive = this.chatFilter === "pinned";
+      pinnedBtn.classList.toggle("is-active", pinActive);
+      pinnedBtn.setAttribute("aria-pressed", pinActive ? "true" : "false");
+      const pinIcon = renderIconSvg("pin", { size: 11, className: "metro-icon" });
+      pinnedBtn.innerHTML = `${pinIcon}<span>PINNED · ${pinnedList.length}</span>`;
+      pinnedBtn.title = pinActive
+        ? "Showing pinned messages — click to show all chat"
+        : "Filter chat to show pinned messages";
+    }
+  }
+
+  _summarizePinnedMessagePreview(m) {
+    if (!m || !m.payload) return { prompt: "", body: "" };
+    if (m.type === "bot" && typeof m.payload === "object") {
+      const card = normalizeAssistantCardPayload(m.payload);
+      const title = stripBotEmojis(card.title || m.authorName || "Bot").trim();
+      const badge = stripBotEmojis(card.badge || "").trim();
+      let exchangeSummary = "";
+      if (Array.isArray(card.blocks)) {
+        for (const blk of card.blocks) {
+          const ex = parseLastExchangeBlock(blk);
+          if (ex) {
+            const reqPart = ex.prompt ? `${ex.speaker}: ${ex.prompt}` : "";
+            const resPart = ex.response ? `${ex.responder}: ${ex.response}` : "";
+            exchangeSummary = [reqPart, resPart].filter(Boolean).join(" → ");
+            break;
+          }
+        }
+      }
+      const fallbackText = stripBotEmojis(card.text || "").replace(/\s+/g, " ").trim();
+      const headerPart = badge ? `${title} [${badge}]` : title;
+      return {
+        prompt: "",
+        body: (exchangeSummary || fallbackText || headerPart).slice(0, 220),
+      };
+    }
+    if (m.type === "chat" && typeof m.payload === "object") {
+      const isReply = Boolean(m.payload.assistant || m.payload.replyTo?.pipeline);
+      const prompt = isReply
+        ? findPromptForAssistantReply(this.logMessages, m.id, m.payload.replyTo)
+        : "";
+      let text = String(m.payload.text || "").replace(/\s+/g, " ").trim();
+      if (!text) {
+        const imgs = Array.isArray(m.payload.images) ? m.payload.images.length : 0;
+        const vids = Array.isArray(m.payload.videos) ? m.payload.videos.length : 0;
+        if (vids > 0) text = `[${vids} video${vids > 1 ? "s" : ""}]`;
+        else if (imgs > 0) text = `[${imgs} image${imgs > 1 ? "s" : ""}]`;
+        else text = "(empty message)";
+      }
+      return {
+        prompt: prompt.slice(0, 140),
+        body: text.slice(0, 220),
+      };
+    }
+    return {
+      prompt: "",
+      body: JSON.stringify(m.payload).slice(0, 180),
+    };
+  }
+
+  renderPinnedMessagesBar() {
+    const bar = this.el?.["chat-pinned-bar"];
+    const listEl = this.el?.["chat-pinned-list"];
+    const countEl = this.el?.["chat-pinned-count"];
+    const toggleBtn = this.el?.["btn-chat-pinned-toggle"];
+    if (!bar || !listEl) return;
+
+    const pinnedMsgs = this._getValidPinnedMessages();
+    if (pinnedMsgs.length === 0) {
+      bar.classList.add("hidden");
+      if (this._lastPinnedSig !== "empty") {
+        listEl.innerHTML = "";
+        this._lastPinnedSig = "empty";
+      }
+      return;
+    }
+
+    bar.classList.remove("hidden");
+    bar.classList.toggle("is-collapsed", this.pinnedBarCollapsed);
+    if (countEl) countEl.textContent = String(pinnedMsgs.length);
+    if (toggleBtn) {
+      toggleBtn.textContent = this.pinnedBarCollapsed ? "Show" : "Hide";
+      toggleBtn.setAttribute("aria-expanded", this.pinnedBarCollapsed ? "false" : "true");
+    }
+
+    const sig = `${this.pinnedBarCollapsed ? "c1" : "c0"}:${pinnedMsgs
+      .map((m) => `${m.id}|${messageEditRev(m)}`)
+      .join(",")}`;
+    if (sig === this._lastPinnedSig) return;
+    this._lastPinnedSig = sig;
+
+    if (this.pinnedBarCollapsed) {
+      listEl.classList.add("hidden");
+      return;
+    }
+    listEl.classList.remove("hidden");
+
+    const rowsHtml = pinnedMsgs
+      .map((m) => {
+        const stripeColor = this.getPeerColorSpec(m.author);
+        const stripeStyle = stripeColor.styleAttr ? ` style="${stripeColor.styleAttr}"` : "";
+        const preview = this._summarizePinnedMessagePreview(m);
+        const author = escapeHtml(normalizeAiLabelText(m.authorName || "Peer", "Peer"));
+        const aiTag = isAiRelatedMessage(m, this._detectedAssistant?.peerId || "")
+          ? '<span class="chat-pinned-tag">AI</span>'
+          : m.type === "bot"
+            ? '<span class="chat-pinned-tag">BOT</span>'
+            : "";
+        const promptHtml = preview.prompt
+          ? `<span class="chat-pinned-prompt"><span class="chat-pinned-prompt-lbl">REQ</span> ${escapeHtml(preview.prompt)}</span>`
+          : "";
+        return `
+          <div class="chat-pinned-item" role="listitem" data-pinned-item-id="${escapeHtml(m.id)}">
+            <span class="chat-pinned-stripe ${stripeColor.className}"${stripeStyle} aria-hidden="true"></span>
+            <button type="button" class="chat-pinned-jump" data-jump-pinned="${escapeHtml(m.id)}" title="Jump to pinned message in chat">
+              <span class="chat-pinned-meta">
+                <strong class="chat-pinned-author">${author}</strong>
+                ${aiTag}
+                <span class="chat-pinned-time">${escapeHtml(formatTime(m.ts))}</span>
+              </span>
+              ${promptHtml}
+              <span class="chat-pinned-body">${escapeHtml(preview.body)}</span>
+            </button>
+            <button type="button" class="chat-pinned-unpin" data-unpin-msg="${escapeHtml(m.id)}" title="Unpin message" aria-label="Unpin message">×</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.innerHTML = rowsHtml;
+    for (const jumpBtn of listEl.querySelectorAll("[data-jump-pinned]")) {
+      jumpBtn.addEventListener("click", () => this.jumpToMessage(jumpBtn.dataset.jumpPinned));
+    }
+    for (const unpinBtn of listEl.querySelectorAll("[data-unpin-msg]")) {
+      unpinBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.togglePinMessage(unpinBtn.dataset.unpinMsg);
+      });
     }
   }
 
@@ -19361,11 +20021,14 @@ export class P2PDirectApp {
         const selfStyle = selfColorSpec.styleAttr ? ` style="${selfColorSpec.styleAttr}"` : "";
         const selfInitials = escapeHtml(avatarInitials(this.status.authorName));
         const selfMuted = this.voice.muted || this.voice.listenOnly;
-        const selfStateText = this.voice.listenOnly
-          ? "Listen-Only"
-          : this.voice.muted
-            ? "Muted"
-            : "Live";
+        const selfCardMuted = selfMuted || this.voice.deafened;
+        const selfStateText = this.voice.deafened
+          ? "Deafened"
+          : this.voice.listenOnly
+            ? "Listen-Only"
+            : this.voice.muted
+              ? "Muted"
+              : "Live";
         const muteLabel = this.voice.listenOnly
           ? "Listen-only mode"
           : this.voice.muted
@@ -19374,10 +20037,10 @@ export class P2PDirectApp {
         const deafenLabel = this.voice.deafened ? "Undeafen audio" : "Deafen audio";
 
         items.push(`
-          <li class="voice-card is-self ${selfTheme}${selfMuted ? " is-color-muted" : ""}${enteringClass}" data-voice-row="self"${selfStyle}>
+          <li class="voice-card is-self ${selfTheme}${selfCardMuted ? " is-color-muted" : ""}${this.voice.deafened ? " is-deafened" : ""}${enteringClass}" data-voice-row="self"${selfStyle}>
             <div class="voice-tile-top">
               <span class="tile-mono">${selfInitials}</span>
-              <span class="tile-status-tag">${SPEAK_STAR_SVG}<span data-voice-state="self">${selfStateText}</span></span>
+              <span class="tile-status-tag">${selfMuted ? MIC_OFF_TINY_SVG : SPEAK_STAR_SVG}<span data-voice-state="self">${selfStateText}</span></span>
             </div>
             <div class="tile-lower">
               <div class="voice-tile-mid">
@@ -19425,7 +20088,8 @@ export class P2PDirectApp {
       const peerColorSpec = this.getPeerColorSpec(p.peerId);
       const peerTheme = `${peerColorSpec.className}${peerColorSpec.extraClass}`;
       const peerStyle = peerColorSpec.styleAttr ? ` style="${peerColorSpec.styleAttr}"` : "";
-      const initials = escapeHtml(avatarInitials(p.authorName));
+      const displayPeerName = p.isBot ? normalizeAiLabelText(p.authorName, "AI") : p.authorName;
+      const initials = escapeHtml(avatarInitials(displayPeerName));
       const botPill = p.isBot ? '<span class="voice-bot-pill">BOT</span>' : "";
       const voiceControls = voiceControlsByPeer.get(p.peerId) || null;
       const botControlsHtml = voiceControls
@@ -19439,22 +20103,24 @@ export class P2PDirectApp {
         const mixer = this.voice.peerMixers.get(p.peerId);
         const localMuted = Boolean(mixer && mixer.muted);
         const volPct = mixer ? Math.round(mixer.volume * 100) : 100;
-        const peerColorMuted = this.voice.deafened || localMuted || Boolean(p.voiceMuted);
-        const peerStateText = this.voice.deafened
-          ? "Deafened"
-          : p.voiceMuted || localMuted
-            ? "Muted"
+        const peerSelfMuted = Boolean(p.voiceMuted);
+        const peerColorMuted = localMuted || peerSelfMuted;
+        const peerStateText = peerSelfMuted
+          ? "Muted"
+          : localMuted
+            ? "Local Mute"
             : "Live";
+        const peerStatusIcon = peerSelfMuted ? MIC_OFF_TINY_SVG : SPEAK_STAR_SVG;
 
         items.push(`
-          <li class="voice-card ${peerTheme}${peerColorMuted ? " is-color-muted" : ""}${botControlsCls}${botThinkingCls}${enteringClass}" data-voice-row="${escapeHtml(p.peerId)}"${peerStyle}>
+          <li class="voice-card ${peerTheme}${peerColorMuted ? " is-color-muted" : ""}${peerSelfMuted ? " is-remote-muted" : ""}${botControlsCls}${botThinkingCls}${enteringClass}" data-voice-row="${escapeHtml(p.peerId)}"${peerStyle}>
             <div class="voice-tile-top">
               <span class="tile-mono">${initials}</span>
-              <span class="tile-status-tag">${SPEAK_STAR_SVG}<span data-voice-state="${escapeHtml(p.peerId)}">${peerStateText}</span></span>
+              <span class="tile-status-tag">${peerStatusIcon}<span data-voice-state="${escapeHtml(p.peerId)}">${peerStateText}</span></span>
             </div>
             <div class="tile-lower">
               <div class="voice-tile-mid">
-                <span class="voice-card-name">${escapeHtml(p.authorName)}</span>
+                <span class="voice-card-name">${escapeHtml(displayPeerName)}</span>
                 ${botPill}
               </div>
               ${botControlsHtml}
@@ -19472,7 +20138,7 @@ export class P2PDirectApp {
                     max="150"
                     value="${volPct}"
                     data-peer-voice-vol="${escapeHtml(p.peerId)}"
-                    aria-label="Volume for ${escapeHtml(p.authorName)}"
+                    aria-label="Volume for ${escapeHtml(displayPeerName)}"
                   />
                 </div>
               </div>
@@ -19483,15 +20149,16 @@ export class P2PDirectApp {
         `);
       } else {
         const previewStateText = p.voiceMuted ? "Muted" : "In Voice";
+        const previewStatusIcon = p.voiceMuted ? MIC_OFF_TINY_SVG : SPEAK_STAR_SVG;
         items.push(`
           <li class="voice-card is-channel-preview ${peerTheme}${p.voiceMuted ? " is-color-muted" : ""}${botControlsCls}${botThinkingCls}${enteringClass}" data-voice-row="${escapeHtml(p.peerId)}"${peerStyle}>
             <div class="voice-tile-top">
               <span class="tile-mono">${initials}</span>
-              <span class="tile-status-tag">${SPEAK_STAR_SVG}<span data-voice-state="${escapeHtml(p.peerId)}">${previewStateText}</span></span>
+              <span class="tile-status-tag">${previewStatusIcon}<span data-voice-state="${escapeHtml(p.peerId)}">${previewStateText}</span></span>
             </div>
             <div class="tile-lower">
               <div class="voice-tile-mid">
-                <span class="voice-card-name">${escapeHtml(p.authorName)}</span>
+                <span class="voice-card-name">${escapeHtml(displayPeerName)}</span>
                 ${botPill}
               </div>
               ${botControlsHtml}
@@ -19799,11 +20466,14 @@ export class P2PDirectApp {
 
     let stateLabel = "IDLE";
     let stateTone = "is-muted";
-    if (this.voice.deafened) {
-      stateLabel = "DEAF";
-      stateTone = "is-muted";
-    } else if (mixer?.muted || peer.voiceMuted) {
+    if (peer.voiceMuted) {
       stateLabel = "MUTED";
+      stateTone = "is-muted";
+    } else if (mixer?.muted) {
+      stateLabel = "LOCAL MUTE";
+      stateTone = "is-muted";
+    } else if (this.voice.deafened) {
+      stateLabel = "DEAF";
       stateTone = "is-muted";
     } else if (isPlaying) {
       stateLabel = "PLAY";
@@ -20502,10 +21172,11 @@ export class P2PDirectApp {
         isRelayed || isPeerHop
           ? `<button type="button" class="btn btn-sm" data-try-direct="${escapeHtml(p.peerId)}" title="Retry Direct WebRTC P2P upgrade immediately">Try Direct</button>`
           : "";
+      const displayName = p.isBot ? normalizeAiLabelText(p.authorName, "AI") : p.authorName;
       parts.push(`
         <li class="peer-item ${transportCls}${selectedCls}" data-peer-id="${escapeHtml(p.peerId)}">
           <div class="peer-main">
-            <div class="peer-name">${colorSwatch}${escapeHtml(p.authorName)} ${botBadge} ${hostBadge} ${originBadge} ${voiceBadge}</div>
+            <div class="peer-name">${colorSwatch}${escapeHtml(displayName)} ${botBadge} ${hostBadge} ${originBadge} ${voiceBadge}</div>
             <div class="peer-id">${escapeHtml(p.peerId)} · code ${escapeHtml(p.safetyCode || "—")}${rttLabel}</div>
           </div>
           <div class="peer-item-actions">
@@ -20590,9 +21261,10 @@ export class P2PDirectApp {
       else directCount++;
       const kind = isRelayed ? "relay" : isPeerHop ? "peer-hop" : "direct";
       const mixer = this.voice.peerMixers.get(p.peerId);
+      const topoLabel = p.isBot ? normalizeAiLabelText(p.authorName, "AI") : p.authorName;
       const n = {
         id: p.peerId,
-        label: p.isBot ? `[BOT] ${p.authorName}` : p.authorName,
+        label: p.isBot ? `[BOT] ${topoLabel}` : topoLabel,
         kind,
         transport: kind,
         inVoice: Boolean(p.inVoice),
@@ -20963,7 +21635,7 @@ export class P2PDirectApp {
     box.innerHTML = `
       <div class="topo-insp-head">
         <div class="topo-insp-title">
-          <span>${escapeHtml(peer.authorName)}</span>
+          <span>${escapeHtml(peer.isBot ? normalizeAiLabelText(peer.authorName, "AI") : peer.authorName)}</span>
           ${peer.isBot ? '<span class="bot-tag">BOT</span>' : ""}
           ${isElectedHost ? '<span class="badge host">HOST</span>' : ""}
           <span class="badge ${isRelayed ? "relay" : isPeerHop ? "peer-hop" : "direct"}">${escapeHtml(tech.shortLabel)}</span>
@@ -21256,6 +21928,10 @@ export class P2PDirectApp {
       this.editingMessageId = null;
     }
     this.expandedEditHistory.delete(msgId);
+    if (this.pinnedMessageIds && this.pinnedMessageIds.delete(msgId)) {
+      this._saveSessionPinnedMessages();
+      this._lastPinnedSig = "";
+    }
     try {
       const res = this.wasm.call({
         cmd: "delete_message",
@@ -21467,8 +22143,10 @@ export class P2PDirectApp {
     if (payload.replyTo && typeof payload.replyTo === "object") {
       const r = payload.replyTo;
       if (r.toName || r.pipeline || payload.assistant) {
-        const targetName = escapeHtml(stripBotEmojis(r.toName || r.botName || "Chat") || "Chat");
-        const detail = stripBotEmojis(r.pipeline || r.label || "");
+        const targetName = escapeHtml(
+          normalizeAiLabelText(r.toName || r.botName || "Chat", "Chat")
+        );
+        const detail = normalizeAiLabelText(r.pipeline || r.label || "", "");
         const detailHtml = detail
           ? ` · <span class="chat-reply-pipeline">${escapeHtml(detail)}</span>`
           : "";
@@ -21476,8 +22154,12 @@ export class P2PDirectApp {
           r.spoken === true
             ? `<span class="chat-voice-badge">${renderIconSvg("volume", { size: 11, className: "metro-icon" })}<span>VOICE</span></span>`
             : "";
+        const promptText = findPromptForAssistantReply(this.logMessages, msgId, r);
+        const promptHtml = promptText
+          ? `<div class="chat-reply-prompt"><span class="chat-reply-prompt-label">REQUEST</span><span class="chat-reply-prompt-text">${escapeHtml(promptText)}</span></div>`
+          : "";
         parts.push(
-          `<div class="chat-reply-banner is-assistant-meta"><span>↳ <strong>${targetName}</strong>${detailHtml}</span>${voiceBadgeHtml}</div>`
+          `<div class="chat-reply-banner is-assistant-meta${promptHtml ? " has-prompt" : ""}"><div class="chat-reply-meta-row"><span>↳ <strong>${targetName}</strong>${detailHtml}</span>${voiceBadgeHtml}</div>${promptHtml}</div>`
         );
       } else {
         const targetName = escapeHtml(r.botName || "Bot");
@@ -21955,15 +22637,39 @@ export class P2PDirectApp {
         if (tiles) out.push(`<div class="bot-blk-stats">${tiles}</div>`);
       } else if (type === "callout") {
         const tone = allowedTones.has(blk.tone) ? blk.tone : "info";
-        const resolved = resolveIconAndText(blk.title || "", blk.icon);
+        const exchange = parseLastExchangeBlock(blk);
+        const resolved = resolveIconAndText(blk.title || "", exchange ? blk.icon || "ai" : blk.icon);
         const iconSvg = resolved.icon ? renderIconSvg(resolved.icon, { size: 13, className: "bot-blk-icon" }) : "";
         const titleHtml = resolved.text
           ? `<strong class="bot-blk-callout-title bot-card-title-row">${iconSvg}<span>${escapeHtml(resolved.text)}</span></strong>`
           : "";
-        const textHtml = blk.text
-          ? `<div class="bot-blk-callout-body">${formatBotRichText(blk.text)}</div>`
-          : "";
-        out.push(`<div class="bot-blk-callout is-${tone}">${titleHtml}${textHtml}</div>`);
+        if (exchange) {
+          const exRows = [];
+          if (exchange.prompt) {
+            exRows.push(
+              `<div class="bot-exchange-row is-request">` +
+                `<div class="bot-exchange-head"><span class="bot-exchange-badge is-request">REQUEST</span><span class="bot-exchange-speaker">${escapeHtml(exchange.speaker)}</span></div>` +
+                `<div class="bot-exchange-text">${formatBotRichText(exchange.prompt)}</div>` +
+              `</div>`
+            );
+          }
+          if (exchange.response) {
+            exRows.push(
+              `<div class="bot-exchange-row is-response">` +
+                `<div class="bot-exchange-head"><span class="bot-exchange-badge is-response">${escapeHtml(exchange.responder)}</span></div>` +
+                `<div class="bot-exchange-text">${formatBotRichText(exchange.response)}</div>` +
+              `</div>`
+            );
+          }
+          out.push(
+            `<div class="bot-blk-callout bot-blk-exchange is-${tone}">${titleHtml}<div class="bot-exchange">${exRows.join("")}</div></div>`
+          );
+        } else {
+          const textHtml = blk.text
+            ? `<div class="bot-blk-callout-body">${formatBotRichText(blk.text)}</div>`
+            : "";
+          out.push(`<div class="bot-blk-callout is-${tone}">${titleHtml}${textHtml}</div>`);
+        }
       } else if (type === "table" && Array.isArray(blk.rows)) {
         const cols = Array.isArray(blk.columns) ? blk.columns.slice(0, 6) : [];
         const thead =
@@ -22087,7 +22793,8 @@ export class P2PDirectApp {
   }
 
   renderBotCardPayload(payload) {
-    const p = payload && typeof payload === "object" ? payload : {};
+    const rawPayload = payload && typeof payload === "object" ? payload : {};
+    const p = normalizeAssistantCardPayload(rawPayload);
     const allowedColors = new Set(["cobalt", "mint", "ochre", "coral", "cyan", "ink"]);
     const accent = allowedColors.has(p.color) ? p.color : "cobalt";
     const parts = [];
@@ -23075,7 +23782,11 @@ export class P2PDirectApp {
     let updatedTag = "";
     if (m.updatedLamport) {
       const editorId = m.editedBy || m.author;
-      const editorName = m.editedByName || m.authorName || "Peer";
+      const rawEditorName = m.editedByName || m.authorName || "Peer";
+      const editorName =
+        this.isPeerBot(editorId) || (editorId === m.author && showBotTag)
+          ? normalizeAiLabelText(rawEditorName, "AI")
+          : rawEditorName;
       const editorSpec = this.getPeerColorSpec(editorId);
       const editorStyle = editorSpec.styleAttr ? ` style="${editorSpec.styleAttr}"` : "";
       const editCount = Number(m.editCount) || (Array.isArray(m.edits) ? m.edits.length : 1);
@@ -23096,13 +23807,19 @@ export class P2PDirectApp {
     }
 
     const historyHtml = isHistOpen ? this._renderEditHistoryHtml(m) : "";
-    const effectiveRev = `${messageEditRev(m)}:${isEditing ? "edit" : "view"}:${isHistOpen ? "h1" : "h0"}`;
+    const isPinned = Boolean(this.pinnedMessageIds && this.pinnedMessageIds.has(m.id));
+    const pinnedTagHtml = isPinned ? '<span class="msg-pinned-tag">PINNED</span>' : "";
+    const effectiveRev = `${messageEditRev(m)}:${isEditing ? "edit" : "view"}:${isHistOpen ? "h1" : "h0"}:${isPinned ? "p1" : "p0"}`;
 
     const isAssistantReply = Boolean(
       isChat && (m.payload?.assistant || (m.payload?.replyTo && m.payload.replyTo.pipeline))
     );
+    const displayAuthorName =
+      showBotTag || isAssistantReply
+        ? normalizeAiLabelText(m.authorName, "AI")
+        : m.authorName;
     const article = document.createElement("article");
-    article.className = `log-entry${isSelf ? " is-self" : ""}${isBotMsg ? " is-bot-entry" : ""}${isAssistantReply ? " is-assistant-reply" : ""}${isPersistentWf ? " is-persistent-wf" : ""}${isEditing ? " is-editing" : ""}${isNew ? " is-new" : ""}`;
+    article.className = `log-entry${isSelf ? " is-self" : ""}${isBotMsg ? " is-bot-entry" : ""}${isAssistantReply ? " is-assistant-reply" : ""}${isPersistentWf ? " is-persistent-wf" : ""}${isPinned ? " is-pinned" : ""}${isEditing ? " is-editing" : ""}${isNew ? " is-new" : ""}`;
     article.dataset.msgId = m.id;
     article.dataset.rev = effectiveRev;
     article.innerHTML = `
@@ -23110,15 +23827,24 @@ export class P2PDirectApp {
       <div class="log-entry-main">
         <div class="log-entry-head">
           <div class="log-author-group">
-            <span class="log-author">${escapeHtml(m.authorName)}</span>
+            <span class="log-author">${escapeHtml(displayAuthorName)}</span>
             ${botTagHtml}
             ${typeTag}
+            ${pinnedTagHtml}
             ${updatedTag}
           </div>
           <div class="log-head-right">
             <span class="log-order-tuple" title="Order (lamport ${m.lamport}) · ${escapeHtml(m.id)}">
               ${escapeHtml(formatTime(m.ts))}
             </span>
+            <button
+              type="button"
+              class="msg-pin-btn${isPinned ? " is-pinned" : ""}"
+              data-pin-msg="${escapeHtml(m.id)}"
+              aria-pressed="${isPinned ? "true" : "false"}"
+              title="${isPinned ? "Unpin message" : "Pin message to keep it visible at top of chat"}"
+              aria-label="${isPinned ? "Unpin message" : "Pin message"}"
+            >${PIN_SVG}</button>
             <button
               type="button"
               class="msg-edit-btn"
@@ -23139,6 +23865,11 @@ export class P2PDirectApp {
         ${historyHtml}
       </div>
     `;
+
+    const pinBtn = article.querySelector("[data-pin-msg]");
+    if (pinBtn) {
+      pinBtn.addEventListener("click", () => this.togglePinMessage(m.id));
+    }
 
     const histBtn = article.querySelector("[data-toggle-edit-history]");
     if (histBtn) {
@@ -23628,9 +24359,13 @@ export class P2PDirectApp {
   renderLog() {
     this.syncWarframeUiStatus();
     this.syncBuiltinBotsUiStatus();
+    this.renderChatFilterPills();
+    this.renderPinnedMessagesBar();
     const feed = this.el["log-feed"];
     const query = this.advancedMode ? this.el["log-search-input"].value.trim().toLowerCase() : "";
     const typeFilter = this.advancedMode ? this.el["log-type-filter"].value : "";
+    const chatFilter = this.chatFilter || "all";
+    const assistantPeerId = this._detectedAssistant?.peerId || "";
 
     // Raw JSON mode renders the COMPLETE immutable append-only event log (originals + msg-edit + msg-delete)
     if (this.advancedMode && this.rawJsonMode) {
@@ -23714,6 +24449,8 @@ export class P2PDirectApp {
     }
 
     const filtered = this.logMessages.filter((m) => {
+      if (chatFilter === "ai" && !isAiRelatedMessage(m, assistantPeerId)) return false;
+      if (chatFilter === "pinned" && !this.pinnedMessageIds.has(m.id)) return false;
       if (typeFilter && m.type !== typeFilter) return false;
       if (!query) return true;
       // Avoid scanning huge base64 image/GIF/video strings when searching text
@@ -23768,9 +24505,10 @@ export class P2PDirectApp {
     const msgDomRev = (m) => {
       const isEditing = this.editingMessageId === m.id;
       const isHistOpen = Boolean(m.updatedLamport && this.expandedEditHistory.has(m.id));
-      return `${messageEditRev(m)}:${isEditing ? "edit" : "view"}:${isHistOpen ? "h1" : "h0"}`;
+      const isPinned = Boolean(this.pinnedMessageIds && this.pinnedMessageIds.has(m.id));
+      return `${messageEditRev(m)}:${isEditing ? "edit" : "view"}:${isHistOpen ? "h1" : "h0"}:${isPinned ? "p1" : "p0"}`;
     };
-    const chatKey = `chat:${myId}:${filtered.map((m) => `${m.id}|${msgDomRev(m)}`).join(",")}`;
+    const chatKey = `chat:${myId}:${chatFilter}:${filtered.map((m) => `${m.id}|${msgDomRev(m)}`).join(",")}`;
     if (this.logRenderState.mode === "chat" && this.logRenderState.key === chatKey) {
       return;
     }

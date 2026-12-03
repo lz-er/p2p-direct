@@ -7,7 +7,13 @@ const {
   detectRoomAssistant,
   parseChatCommandPrefix,
   getSlashCommandSuggestions,
+  isAssistantBotCard,
+  normalizeAssistantCardPayload,
+  parseLastExchangeBlock,
+  isAiRelatedMessage,
+  findPromptForAssistantReply,
 } = await import("../app.js");
+import { readFileSync } from "node:fs";
 
 function createMockClassList(initial = []) {
   const set = new Set(initial);
@@ -54,6 +60,7 @@ describe("Agent Chat UI — detectRoomAssistant", () => {
     const detected = detectRoomAssistant(messages, peers);
     assert.deepEqual(detected, {
       peerId: "bot-ha",
+      msgId: "m-ha-1",
       name: "Assistant",
       pipelineName: "Assist LLM",
       wakeWordLabel: "Hey Jarvis",
@@ -159,7 +166,9 @@ describe("Agent Chat UI — parseChatCommandPrefix & getSlashCommandSuggestions"
     assert.equal(all[0].command, "/ai ");
     assert.equal(all[0].label, "/ai <message>");
     assert.equal(all[0].submit, false);
-    assert.match(all[0].desc, /Home Assistant \(Assist LLM\)/);
+    assert.equal(all[0].enterAgentMode, true);
+    assert.match(all[0].desc, /Ask AI \(Assist LLM\)/);
+    assert.doesNotMatch(all[0].desc, /Home Assistant/i);
     assert.equal(all[1].command, "/listen");
     assert.equal(all[1].submit, true);
     assert.equal(all[2].command, "/ai");
@@ -304,5 +313,363 @@ describe("Agent Chat UI — renderChatPayload, /ai composer & #chat-thinking-bar
     assert.equal(app.el["composer-agent-pill"].classList.contains("hidden"), true);
     assert.equal(app.el["chat-composer-form"].classList.contains("is-agent-mode"), false);
     assert.equal(app.el["chat-text-input"].placeholder, "Write a message…");
+  });
+});
+
+describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode & Voice Mute/Deafen", () => {
+  it("parses structured & legacy Last Exchange blocks and renders distinct Request vs AI Response rows", () => {
+    // Legacy v39 single-line callout where request and response ran together
+    const legacy = parseLastExchangeBlock({
+      type: "callout",
+      title: "Last Exchange",
+      text: "**leo:** what model are you? **Assist:** I'm Gemini 4 Neon, built by Google!",
+    });
+    assert.deepEqual(legacy, {
+      speaker: "leo",
+      prompt: "what model are you?",
+      responder: "AI",
+      response: "I'm Gemini 4 Neon, built by Google!",
+    });
+
+    // Structured v44 exchange block
+    const app = new P2PDirectApp();
+    const html = app._renderBotBlocksHtml(
+      [
+        {
+          type: "callout",
+          tone: "info",
+          icon: "ai",
+          title: "Last Exchange",
+          text: "**leo:** what model are you?\n**AI:** I'm Gemini 4 Neon.",
+          exchange: {
+            speaker: "leo",
+            prompt: "what model are you?",
+            responder: "AI",
+            response: "I'm Gemini 4 Neon.",
+          },
+        },
+      ],
+      "msg-card-1",
+      false
+    );
+    assert.match(html, /class="bot-blk-callout bot-blk-exchange is-info"/);
+    assert.match(html, /class="bot-exchange-row is-request"/);
+    assert.match(html, /class="bot-exchange-badge is-request">REQUEST<\/span>/);
+    assert.match(html, /class="bot-exchange-speaker">leo<\/span>/);
+    assert.match(html, /what model are you\?/);
+    assert.match(html, /class="bot-exchange-row is-response"/);
+    assert.match(html, /class="bot-exchange-badge is-response">AI<\/span>/);
+    assert.match(html, /I&#39;m Gemini 4 Neon\.|I'm Gemini 4 Neon\./);
+  });
+
+  it("normalizes legacy Home Assistant bot cards into AI-only wording and strips the ha:ask_input field", () => {
+    const legacyCard = {
+      subtitle: "HOME ASSISTANT VOICE",
+      title: "Home Assistant",
+      icon: "home",
+      badge: "WAITING HA",
+      footer: "Wyoming :10700 · Say wake word, click Listen Now, or type /ai <msg>",
+      assistantMeta: { pipelineName: "Home Assistant", wakeWordLabel: "Hey Jarvis" },
+      voiceControls: {
+        status: "Waiting HA",
+        buttons: [{ id: "ha:listen", label: "Listen Now" }],
+      },
+      blocks: [
+        {
+          type: "stats",
+          items: [
+            { label: "Satellite", value: "Offline" },
+            { label: "Wake Word", value: "Hey Jarvis" },
+          ],
+        },
+        {
+          type: "callout",
+          icon: "mic",
+          title: "Last Exchange",
+          text: "**leo:** hi **Assist:** hello",
+        },
+        {
+          type: "input",
+          id: "ha:ask_input",
+          placeholder: "Ask Home Assistant...",
+          submitLabel: "Ask",
+        },
+      ],
+    };
+
+    assert.equal(isAssistantBotCard(legacyCard), true);
+    const norm = normalizeAssistantCardPayload(legacyCard);
+    assert.equal(norm.title, "AI");
+    assert.equal(norm.subtitle, "AI VOICE");
+    assert.equal(norm.icon, "ai");
+    assert.equal(norm.badge, "OFFLINE");
+    assert.equal(norm.voiceControls.status, "Offline");
+    assert.equal(norm.assistantMeta.pipelineName, "AI");
+    assert.doesNotMatch(norm.footer, /Wyoming|Home Assistant/i);
+    assert.equal(norm.blocks.some((b) => b.type === "input"), false);
+    assert.equal(norm.blocks[0].items[0].label, "Status");
+    assert.equal(norm.blocks[1].icon, "ai");
+  });
+
+  it("repeats the user's request inside AI chat replies (explicit replyTo.prompt and legacy log fallback)", () => {
+    const app = new P2PDirectApp();
+    app.logMessages = [
+      {
+        id: "m-q-1",
+        type: "chat",
+        author: "peer-leo",
+        authorName: "leo",
+        payload: { text: "/ai what model are you?" },
+      },
+      {
+        id: "m-a-1",
+        type: "chat",
+        author: "bot-ai",
+        authorName: "Home Assistant",
+        payload: {
+          text: "I'm Gemini 4 Neon.",
+          assistant: true,
+          replyTo: {
+            toName: "leo",
+            botName: "Home Assistant",
+            label: "Assist",
+            pipeline: "Assist",
+            spoken: false,
+          },
+        },
+      },
+    ];
+
+    // Legacy v39 fallback finds preceding /ai prompt from same author
+    assert.equal(
+      findPromptForAssistantReply(app.logMessages, "m-a-1", app.logMessages[1].payload.replyTo),
+      "what model are you?"
+    );
+    const renderedFallback = app.renderChatPayload(app.logMessages[1].payload, "m-a-1");
+    assert.match(renderedFallback.html, /class="chat-reply-banner is-assistant-meta has-prompt"/);
+    assert.match(renderedFallback.html, /class="chat-reply-prompt-label">REQUEST<\/span>/);
+    assert.match(renderedFallback.html, /class="chat-reply-prompt-text">what model are you\?<\/span>/);
+    assert.match(renderedFallback.html, /class="chat-reply-pipeline">AI<\/span>/);
+
+    // Explicit v44 replyTo.prompt takes precedence
+    const renderedExplicit = app.renderChatPayload(
+      {
+        text: "Done.",
+        assistant: true,
+        replyTo: {
+          toName: "leo",
+          botName: "AI",
+          label: "AI",
+          pipeline: "",
+          spoken: true,
+          prompt: "set a 5 minute timer",
+        },
+      },
+      "m-a-2"
+    );
+    assert.match(renderedExplicit.html, /class="chat-reply-prompt-text">set a 5 minute timer<\/span>/);
+  });
+
+  it("auto-activates /ai mode when typing '/ai ' or picking '/ai <message>' from slash menu", () => {
+    const app = new P2PDirectApp();
+    const input = { value: "/ai ", placeholder: "Write a message…", focused: false, focus() { this.focused = true; }, setSelectionRange() {} };
+    app.el = {
+      "btn-composer-ai": { classList: createMockClassList(), title: "", setAttribute() {} },
+      "composer-agent-pill": { classList: createMockClassList(["hidden"]) },
+      "chat-composer-form": { classList: createMockClassList() },
+      "chat-text-input": input,
+      "chat-slash-menu": { classList: createMockClassList(["hidden"]), innerHTML: "" },
+      "chat-thinking-bar": { classList: createMockClassList(["hidden"]), innerHTML: "" },
+    };
+    app.status = { peerId: "self", authorName: "leo", peers: [{ peerId: "bot-ai", authorName: "AI", isBot: true }] };
+    app.logMessages = [
+      { id: "m-ai", type: "bot", author: "bot-ai", payload: { assistantMeta: { commands: ["/ai", "/listen"] } } },
+    ];
+    app.syncAssistantComposerUi();
+
+    assert.equal(app.tryAutoActivateAgentModeFromInput(), true);
+    assert.equal(app.composerAgentMode, true);
+    assert.equal(input.value, "");
+
+    // Also works when pasting "/ai explain this"
+    app.setComposerAgentMode(false);
+    input.value = "/ai explain this";
+    assert.equal(app.tryAutoActivateAgentModeFromInput(), true);
+    assert.equal(app.composerAgentMode, true);
+    assert.equal(input.value, "explain this");
+
+    // Selecting "/ai <message>" from slash menu enters agent mode
+    app.setComposerAgentMode(false);
+    input.value = "/ai";
+    app.applySlashCommand({ command: "/ai ", submit: false, enterAgentMode: true });
+    assert.equal(app.composerAgentMode, true);
+    assert.equal(input.value, "");
+  });
+
+  it("identifies AI-related messages, filters via AI/Pinned header badges, and pins messages in sticky bar", () => {
+    const app = new P2PDirectApp();
+    app.activeRoom = { topic: "room-test-pins" };
+    const aiBtnAttrs = {};
+    const pinBtnAttrs = {};
+    const pinnedListEl = {
+      innerHTML: "",
+      classList: createMockClassList(),
+      querySelectorAll: () => [],
+    };
+    app.el = {
+      "btn-chat-ai-filter": {
+        innerHTML: "",
+        title: "",
+        classList: createMockClassList(["hidden"]),
+        setAttribute(k, v) { aiBtnAttrs[k] = v; },
+      },
+      "btn-chat-pinned-filter": {
+        innerHTML: "",
+        title: "",
+        classList: createMockClassList(["hidden"]),
+        setAttribute(k, v) { pinBtnAttrs[k] = v; },
+      },
+      "chat-pinned-bar": { classList: createMockClassList(["hidden"]) },
+      "chat-pinned-count": { textContent: "0" },
+      "btn-chat-pinned-toggle": { textContent: "Hide", setAttribute() {} },
+      "chat-pinned-list": pinnedListEl,
+    };
+    app.status = {
+      peerId: "peer-leo",
+      authorName: "leo",
+      peers: [{ peerId: "bot-ai", authorName: "AI", isBot: true }],
+    };
+    const mCard = { id: "m-card", type: "bot", author: "bot-ai", authorName: "AI", ts: 1000, payload: { title: "AI", assistantMeta: {} } };
+    const mNormal = { id: "m-chat", type: "chat", author: "peer-leo", authorName: "leo", ts: 2000, payload: { text: "hello everyone" } };
+    const mPrompt = { id: "m-q", type: "chat", author: "peer-leo", authorName: "leo", ts: 3000, payload: { text: "/ai what is 2+2?" } };
+    const mReply = {
+      id: "m-a",
+      type: "chat",
+      author: "bot-ai",
+      authorName: "AI",
+      ts: 4000,
+      payload: { text: "4.", assistant: true, replyTo: { toName: "leo", prompt: "what is 2+2?" } },
+    };
+    app.logMessages = [mCard, mNormal, mPrompt, mReply];
+    app._detectedAssistant = detectRoomAssistant(app.logMessages, app.status.peers);
+
+    assert.equal(isAiRelatedMessage(mCard, "bot-ai"), true);
+    assert.equal(isAiRelatedMessage(mNormal, "bot-ai"), false);
+    assert.equal(isAiRelatedMessage(mPrompt, "bot-ai"), true);
+    assert.equal(isAiRelatedMessage(mReply, "bot-ai"), true);
+
+    // Filter pills update cleanly
+    app.renderChatFilterPills();
+    assert.equal(app.el["btn-chat-ai-filter"].classList.contains("hidden"), false);
+    assert.match(app.el["btn-chat-ai-filter"].innerHTML, /AI · 3/);
+    assert.equal(app.el["btn-chat-pinned-filter"].classList.contains("hidden"), true);
+
+    app.renderLog = () => {};
+    app.showToast = () => {};
+    app.setChatFilter("ai");
+    assert.equal(app.chatFilter, "ai");
+    assert.equal(aiBtnAttrs["aria-pressed"], "true");
+    assert.equal(app.el["btn-chat-ai-filter"].classList.contains("is-active"), true);
+
+    // Pin an AI reply -> sticky bar opens with prompt + body preview and Pinned filter pill appears
+    app.togglePinMessage("m-a");
+    assert.equal(app.pinnedMessageIds.has("m-a"), true);
+    assert.equal(app.el["chat-pinned-bar"].classList.contains("hidden"), false);
+    assert.equal(app.el["chat-pinned-count"].textContent, "1");
+    assert.match(pinnedListEl.innerHTML, /chat-pinned-prompt/);
+    assert.match(pinnedListEl.innerHTML, /what is 2\+2\?/);
+    assert.match(pinnedListEl.innerHTML, /chat-pinned-body">4\.<\/span>/);
+    assert.equal(app.el["btn-chat-pinned-filter"].classList.contains("hidden"), false);
+    assert.match(app.el["btn-chat-pinned-filter"].innerHTML, /PINNED · 1/);
+
+    // Unpinning hides pinned bar & resets pinned filter
+    app.setChatFilter("pinned");
+    assert.equal(app.chatFilter, "pinned");
+    assert.equal(pinBtnAttrs["aria-pressed"], "true");
+    app.togglePinMessage("m-a");
+    assert.equal(app.pinnedMessageIds.has("m-a"), false);
+    assert.equal(app.el["chat-pinned-bar"].classList.contains("hidden"), true);
+    assert.equal(app.chatFilter, "all");
+  });
+
+  it("preserves remote peers' Muted visibility while deafened, links deafen/mute cleanly, and keeps .tile-mute-btn fixed-width", () => {
+    const app = new P2PDirectApp();
+    app.voice.inVoice = true;
+    app.voice.muted = false;
+    app.voice.deafened = false;
+    app.voice.listenOnly = false;
+    app.sendVoicePresenceToAllPeers = () => {};
+    app.syncVoiceAudioRouting = () => {};
+    app.renderHeader = () => {};
+    app.renderVoicePanel = P2PDirectApp.prototype.renderVoicePanel;
+    app.updateVoiceMeters = () => {};
+    app.playUiSound = () => {};
+    app.showToast = () => {};
+    app.wasm = null;
+
+    const listEl = {
+      innerHTML: "",
+      classList: createMockClassList(),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    app.el = {
+      "voice-participant-list": listEl,
+      "voice-status-badge": { textContent: "", className: "badge" },
+      "voice-join-card": { classList: createMockClassList() },
+      "voice-join-hint": { classList: createMockClassList(), textContent: "" },
+      "voice-packet-stats": { textContent: "" },
+      "voice-panel": { classList: createMockClassList() },
+    };
+    app.status = {
+      peerId: "self-id",
+      authorName: "leo",
+      peers: [
+        { peerId: "peer-muted", authorName: "Alice", inVoice: true, voiceMuted: true, isBot: false },
+        { peerId: "peer-live", authorName: "Bob", inVoice: true, voiceMuted: false, isBot: false },
+        { peerId: "peer-localmute", authorName: "Carol", inVoice: true, voiceMuted: false, isBot: false },
+      ],
+    };
+    app.voice.peerMixers.set("peer-localmute", { muted: true, volume: 1.0, rms: 0, lastAudioAt: 0 });
+
+    // Deafening auto-mutes mic and remembers previous unmuted state
+    app.toggleVoiceDeafen();
+    assert.equal(app.voice.deafened, true);
+    assert.equal(app.voice.muted, true);
+    assert.equal(app.voice.mutedBeforeDeafen, false);
+
+    // Render voice panel while deafened -> remote muted peer MUST still clearly show Muted + mic-off icon,
+    // and live peer MUST stay Live without being dimmed or overwritten with "Deafened"
+    app.renderVoicePanel(true);
+    const html = listEl.innerHTML;
+    assert.match(html, /data-voice-row="self"[^>]*>[\s\S]*?<span data-voice-state="self">Deafened<\/span>/);
+    assert.match(html, /class="voice-card[^"]*is-color-muted is-remote-muted" data-voice-row="peer-muted"/);
+    assert.match(html, /data-voice-row="peer-muted"[\s\S]*?tile-muted-mic-svg[\s\S]*?<span data-voice-state="peer-muted">Muted<\/span>/);
+    assert.match(html, /data-voice-row="peer-localmute"[\s\S]*?<span data-voice-state="peer-localmute">Local Mute<\/span>/);
+    assert.match(html, /class="voice-card tile-[^"]*" data-voice-row="peer-live"/);
+    assert.doesNotMatch(html, /class="voice-card[^"]*is-color-muted[^"]*" data-voice-row="peer-live"/);
+    assert.match(html, /data-voice-row="peer-live"[\s\S]*?<span data-voice-state="peer-live">Live<\/span>/);
+
+    // Unmuting mic while deafened automatically undeafens
+    app.toggleVoiceMute();
+    assert.equal(app.voice.muted, false);
+    assert.equal(app.voice.deafened, false);
+
+    // Deafening when already muted preserves muted=true on undeafen
+    app.toggleVoiceMute();
+    assert.equal(app.voice.muted, true);
+    app.toggleVoiceDeafen();
+    assert.equal(app.voice.deafened, true);
+    assert.equal(app.voice.mutedBeforeDeafen, true);
+    app.toggleVoiceDeafen();
+    assert.equal(app.voice.deafened, false);
+    assert.equal(app.voice.muted, true);
+
+    // CSS invariant: .tile-mute-btn has fixed width & flex: 0 0 so Mute <-> Unmute never shifts slider
+    const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    const muteBtnRule = css.match(/\.tile-mute-btn\s*\{[^}]+\}/);
+    assert.ok(muteBtnRule, "expected .tile-mute-btn rule in styles.css");
+    assert.match(muteBtnRule[0], /width:\s*\d+px\s*;/);
+    assert.match(muteBtnRule[0], /flex:\s*0\s+0\s+\d+px\s*;/);
   });
 });

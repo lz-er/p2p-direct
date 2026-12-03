@@ -941,7 +941,15 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         commandText: "",
       });
       const card = assistant.buildChatCard();
-      assert.equal(card.icon, "home");
+      assert.equal(card.icon, "ai");
+      assert.equal(card.subtitle, "AI VOICE");
+      assert.equal(card.blocks.some((b) => b.type === "input"), false);
+      assert.doesNotMatch(card.footer, /Wyoming|Home Assistant/i);
+      const exBlock = card.blocks.find((b) => b.type === "callout" && b.title === "Last Exchange");
+      assert.ok(exBlock && exBlock.exchange, "expected structured Last Exchange block on AI chat card");
+      assert.equal(exBlock.exchange.prompt, "Turn on the living room light");
+      assert.equal(exBlock.exchange.responder, "AI");
+      assert.equal(exBlock.exchange.response, "The living room light is now on.");
       const timerBlock = card.blocks.find((b) => b.type === "timer");
       assert.ok(timerBlock, "expected declarative live timer block on HA chat card");
       assert.equal(timerBlock.label, "Tea Timer");
@@ -1106,9 +1114,9 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         pipelineName: "Home Assistant",
       });
 
-      // Before Wyoming connects -> voiceControls shows Waiting HA with Listen Now disabled
+      // Before Wyoming connects -> voiceControls shows Offline with Listen Now disabled
       const waitingCard = assistant.buildChatCard();
-      assert.equal(waitingCard.voiceControls.status, "Waiting HA");
+      assert.equal(waitingCard.voiceControls.status, "Offline");
       assert.equal(waitingCard.voiceControls.statusIcon, "mic");
       assert.equal(waitingCard.voiceControls.statusTone, "ochre");
       assert.equal(waitingCard.voiceControls.activity, "idle");
@@ -2162,6 +2170,7 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         label: "Assist LLM",
         pipeline: "Assist LLM",
         spoken: true,
+        prompt: "Turn on the desk lamp",
       });
 
       // 3b. In-flight askText() transitions voiceControls.activity: idle -> thinking -> idle (even for overlapping calls & when muted)

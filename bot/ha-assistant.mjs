@@ -272,7 +272,7 @@ export function parseHaCliArgs(argv) {
   const args = {
     room: env.P2P_ROOM || "",
     passphrase: env.P2P_PASSPHRASE || "",
-    name: env.P2P_BOT_NAME || "Home Assistant",
+    name: env.P2P_BOT_NAME || "AI",
     relay: env.P2P_RELAY || "",
     wyomingHost: env.WYOMING_HOST || "0.0.0.0",
     wyomingPort: Number(env.WYOMING_PORT || 10700),
@@ -1887,7 +1887,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this.syncChatCard(false);
   }
 
-  sendRoomChat(text, { title = "", speaker = "Home Assistant" } = {}) {
+  sendRoomChat(text, { title = "", speaker = "AI" } = {}) {
     const body = String(text ?? "").trim();
     if (!body) {
       return { ok: false, error: "Message is empty" };
@@ -1921,7 +1921,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this._pushLog("user", speakerName, clean);
 
     if (this.entityControlsDisabled && !this.haClient.noControlPipeline) {
-      const refused = "Entity controls are currently disabled by the Home Assistant admin.";
+      const refused = "Entity controls are currently disabled by the admin.";
       this.lastReply = refused;
       this._pushLog("system", "Controls", refused);
       let postedToChat = false;
@@ -1934,6 +1934,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
             label: "Controls Locked",
             pipeline: "",
             spoken: false,
+            prompt: clean,
           },
           assistant: true,
         });
@@ -1944,7 +1945,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     }
 
     if (!this.haClient.authenticated) {
-      this.lastReply = "Home Assistant WebSocket API is not configured — use voice or set HA_URL/HA_TOKEN.";
+      this.lastReply = "AI text API is not configured — use voice or configure the API connection.";
       this.syncChatCard(false);
       return { text: this.lastReply, spoken: false, postedToChat: false };
     }
@@ -1968,7 +1969,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this.conversationId = res.conversationId || this.conversationId;
     const replyText = String(res.text || "").trim();
     this.lastReply = replyText || "Done.";
-    this._pushLog("assistant", this.options.name || "Home Assistant", this.lastReply);
+    this._pushLog("assistant", this.options.name || "AI", this.lastReply);
 
     let spoken = false;
     if (canSpeak) {
@@ -2003,12 +2004,17 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     if (replyInChat && this.bot && this.roomState === "connected" && replyText) {
       const chunks = splitChatChunks(replyText, 12000);
       const effectivePipelineName = forcedNoControl ? forcedNoControl.name : this.pipelineName;
+      const cleanLabel =
+        effectivePipelineName && !/^(home assistant|assist)$/i.test(effectivePipelineName.trim())
+          ? effectivePipelineName
+          : "AI";
       const replyMeta = {
         toName: speakerName,
         botName: this.options.name,
-        label: effectivePipelineName || "Assist",
+        label: cleanLabel,
         pipeline: effectivePipelineName || "",
         spoken,
+        prompt: clean,
       };
       for (let i = 0; i < chunks.length; i++) {
         const payload =
@@ -2075,7 +2081,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this.wyoming.on("handled", ({ text }) => {
       if (text) {
         this.lastReply = text;
-        this._pushLog("assistant", "Home Assistant", text);
+        this._pushLog("assistant", this.options.name || "AI", text);
       }
       this.syncChatCard(true);
     });
@@ -2285,13 +2291,13 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
         : mode === "speaking"
           ? "speaking"
           : "idle";
-    let badge = "WAITING HA";
+    let badge = "OFFLINE";
     let color = "ochre";
     if (textThinking) {
       badge = "THINKING";
       color = "cyan";
     } else if (!wyConnected) {
-      badge = "WAITING HA";
+      badge = "OFFLINE";
       color = "ochre";
     } else if (this.muted) {
       badge = "MUTED";
@@ -2322,7 +2328,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     const strictLocked = controlsLocked && !this.haClient.noControlPipeline;
 
     const statItems = [
-      { label: "Satellite", value: wyConnected ? "Online" : "Offline", accent: wyConnected ? "mint" : "coral" },
+      { label: "Status", value: wyConnected ? "Online" : "Offline", accent: wyConnected ? "mint" : "coral" },
       {
         label: "Wake Word",
         value: this.wakeWordEnabled && !strictLocked ? (this.wakeWordLabel || "Active") : "Off",
@@ -2412,29 +2418,26 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     }
 
     if (this.lastTranscript || this.lastReply) {
+      const speakerLabel = this.lastSpeaker || "User";
       const lines = [];
       if (this.lastTranscript) {
-        lines.push(`**${this.lastSpeaker || "Voice"}:** ${this.lastTranscript}`);
+        lines.push(`**${speakerLabel}:** ${this.lastTranscript}`);
       }
       if (this.lastReply) {
-        lines.push(`**Assist:** ${this.lastReply}`);
+        lines.push(`**AI:** ${this.lastReply}`);
       }
       blocks.push({
         type: "callout",
         tone: "info",
-        icon: "mic",
+        icon: "ai",
         title: "Last Exchange",
         text: lines.join("\n"),
-      });
-    }
-
-    if (this.haClient.authenticated) {
-      blocks.push({
-        type: "input",
-        id: "ha:ask_input",
-        actionId: "ha:ask_input",
-        placeholder: "Ask Home Assistant (entities, timers, questions)...",
-        submitLabel: "Ask",
+        exchange: {
+          speaker: speakerLabel,
+          prompt: this.lastTranscript || "",
+          responder: "AI",
+          response: this.lastReply || "",
+        },
       });
     }
 
@@ -2444,7 +2447,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       voiceStatus = "Thinking...";
       voiceStatusIcon = "mic";
     } else if (!wyConnected) {
-      voiceStatus = "Waiting HA";
+      voiceStatus = "Offline";
       voiceStatusIcon = this.muted ? "mic-off" : "mic";
     } else if (this.muted) {
       voiceStatus = "Muted";
@@ -2478,9 +2481,9 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
         : "Say wake word, click Listen Now, or type /ai <msg>";
 
     return {
-      subtitle: "HOME ASSISTANT VOICE",
+      subtitle: "AI VOICE",
       title: this.options.name,
-      icon: "home",
+      icon: "ai",
       badge,
       color,
       blocks,
@@ -2534,7 +2537,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
           ],
         },
       ],
-      footer: `Wyoming :${this.wyoming.port} · ${footerHint}`,
+      footer: footerHint,
     };
   }
 
@@ -3124,7 +3127,7 @@ if (isMain) {
         "Options / Env:",
         "  --room, -r           Optional initial room link (P2P_ROOM); omit to control via HA helper or Control Panel",
         "  --passphrase, -p     Optional room passphrase (P2P_PASSPHRASE)",
-        "  --name, -n           Display name in room (P2P_BOT_NAME, default: Home Assistant)",
+        "  --name, -n           Display name in room (P2P_BOT_NAME, default: AI)",
         "  --wyoming-port       Wyoming Satellite TCP port (WYOMING_PORT, default: 10700)",
         "  --area               HA Area name reported by satellite (WYOMING_AREA, default: Voice Room)",
         "  --ui-port            Tiny Control Panel HTTP port (UI_PORT, default: 8787)",

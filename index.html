@@ -115,7 +115,7 @@
             title="App version &amp; Service Worker cache status (click to check for updates)"
           >
             <span class="status-dot version-dot" id="app-version-dot" aria-hidden="true"></span>
-            <strong id="app-version-display">v43</strong>
+            <strong id="app-version-display">v44</strong>
           </button>
           <span class="hidden" id="lamport-display">0</span>
           <button
@@ -917,6 +917,20 @@
                 <span class="panel-meta" id="chat-sync-meta">In-memory<span class="mobile-hide"> · Encrypted</span></span>
                 <button
                   type="button"
+                  id="btn-chat-ai-filter"
+                  class="chat-filter-pill is-ai hidden"
+                  aria-pressed="false"
+                  title="Filter chat to show AI card, /ai prompts, and AI responses"
+                >AI</button>
+                <button
+                  type="button"
+                  id="btn-chat-pinned-filter"
+                  class="chat-filter-pill is-pinned hidden"
+                  aria-pressed="false"
+                  title="Filter chat to show pinned messages"
+                >PINNED</button>
+                <button
+                  type="button"
                   id="btn-chat-warframe-jump"
                   class="chat-wf-pill hidden"
                   title="Jump to the persistent Warframe Worldstate dashboard message in chat"
@@ -954,6 +968,27 @@
               <select id="log-type-filter" class="select-input" aria-label="Filter by message type">
                 <option value="">All types</option>
               </select>
+            </div>
+
+            <div id="chat-pinned-bar" class="chat-pinned-bar hidden" aria-label="Pinned messages">
+              <div class="chat-pinned-head">
+                <span class="chat-pinned-title-group">
+                  <svg class="metro-icon chat-pinned-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                    <line x1="12" y1="16" x2="12" y2="22" />
+                    <polygon points="8 3 16 3 15 9 18 12 18 15 6 15 6 12 9 9" />
+                  </svg>
+                  <span class="chat-pinned-label">Pinned</span>
+                  <span class="chat-pinned-count" id="chat-pinned-count">0</span>
+                </span>
+                <button
+                  type="button"
+                  id="btn-chat-pinned-toggle"
+                  class="chat-pinned-toggle"
+                  aria-expanded="true"
+                  title="Collapse or expand pinned messages"
+                >Hide</button>
+              </div>
+              <div id="chat-pinned-list" class="chat-pinned-list" role="list"></div>
             </div>
 
             <div id="log-feed" class="log-feed" aria-live="polite"></div>
@@ -1021,7 +1056,7 @@
                       id="btn-composer-ai"
                       class="inline-chip inline-chip-btn inline-chip-ai hidden"
                       aria-pressed="false"
-                      title="Toggle /ai mode — ask Assistant in voice + chat"
+                      title="Toggle /ai mode — ask AI in voice + chat"
                     >/ai</button>
                     <span class="inline-chip" title="Links become clickable cards automatically">URL ↗</span>
                     <button
@@ -1698,7 +1733,7 @@
             <div class="adv-version-meta">
               <span class="adv-version-pill">
                 <span class="status-dot version-dot" id="adv-version-dot" aria-hidden="true"></span>
-                <span id="adv-version-number">v43</span>
+                <span id="adv-version-number">v44</span>
               </span>
               <span class="adv-version-sep" aria-hidden="true">·</span>
               <span class="adv-version-sw" id="adv-version-sw">SW checking…</span>
