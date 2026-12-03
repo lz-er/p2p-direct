@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v46";
+export const APP_VERSION = "v47";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -2395,37 +2395,373 @@ function parseFencedCodeSegments(text) {
   return segments;
 }
 
-function formatChatPlainSegment(segment, allLinks, seenHref) {
-  if (!segment) return "";
+function pushUniqueExtractedLink(rawUrl, allLinks, seenHref) {
+  let parsed = null;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      parsed = u;
+    }
+  } catch {
+    parsed = null;
+  }
+  if (!parsed) return null;
+  if (!seenHref.has(parsed.href)) {
+    seenHref.add(parsed.href);
+    const pathLabel =
+      (parsed.pathname === "/" ? "" : parsed.pathname) + (parsed.search || "") + (parsed.hash || "");
+    allLinks.push({
+      href: parsed.href,
+      host: parsed.hostname.replace(/^www\./, ""),
+      path: pathLabel || parsed.pathname || "/",
+    });
+  }
+  return parsed;
+}
+
+function applyChatInlineEmphasis(escapedText) {
+  if (!escapedText) return "";
+  let s = escapedText;
+  // Bold + italic (***text***)
+  s = s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g, "<strong><em>$1</em></strong>");
+  // Bold (**text** or word-bounded __text__)
+  s = s.replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^A-Za-z0-9_])__(?=\S)([^\n]*?\S)__(?=$|[^A-Za-z0-9_])/g, "$1<strong>$2</strong>");
+  // Strikethrough (~~text~~)
+  s = s.replace(/~~(?=\S)([^\n]*?\S)~~/g, '<del class="chat-md-del">$1</del>');
+  // Italic (*text* or word-bounded _text_ — never breaks `2 * 3 * 4` or `snake_case_name`)
+  s = s.replace(/(^|[^*\\])\*(?=\S)([^*\n]*?\S)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[^A-Za-z0-9_\\])_(?=\S)([^_\n]*?\S)_(?=$|[^A-Za-z0-9_])/g, "$1<em>$2</em>");
+  return s;
+}
+
+function formatChatInlineMarkdown(text, allLinks, seenHref) {
+  if (!text) return "";
   const tokens = [];
-  const withStashedInlineCode = segment.replace(/`([^`\n]+)`/g, (full, inner) => {
+  const stash = (html) => {
     const idx = tokens.length;
-    tokens.push(`<code class="chat-inline-code">${escapeHtml(inner)}</code>`);
-    return `\u0000CHCODE${idx}\u0000`;
+    tokens.push(html);
+    return `\u0000CHMD${idx}\u0000`;
+  };
+
+  // 1. Stash inline code spans (`code` or ``code with `tick` ``) first so code stays literal & never linkifies
+  let src = text.replace(/``([^\n]+?)``|`([^`\n]+)`/g, (_, dbl, sgl) => {
+    const inner = dbl !== undefined ? dbl.trim() : sgl;
+    return stash(`<code class="chat-inline-code">${escapeHtml(inner)}</code>`);
   });
-  const { html, links } = extractAndLinkify(withStashedInlineCode);
+
+  // 2. Stash backslash-escaped Markdown punctuation (`\*`, `\_`, `\~`, `\[`, `\]`, `` \` ``)
+  src = src.replace(/\\([\\`*_{}\[\]()#+\-.!~|])/g, (_, ch) => stash(escapeHtml(ch)));
+
+  // 3. Stash Markdown links `[label](https://...)` with balanced-paren URL support & strict http(s) allowlist
+  src = src.replace(
+    /\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()<>]+|\([^\s()<>]*\))+)\)/gi,
+    (full, label, rawUrl) => {
+      const parsed = pushUniqueExtractedLink(rawUrl.trim(), allLinks, seenHref);
+      if (!parsed) return full;
+      const safeHref = escapeHtml(parsed.href);
+      const labelHtml = applyChatInlineEmphasis(escapeHtml(label));
+      return stash(
+        `<a class="chat-link" href="${safeHref}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`
+      );
+    }
+  );
+
+  // 4. Linkify remaining bare URLs (also HTML-escapes all raw text for strict XSS safety)
+  const { html: linkedHtml, links } = extractAndLinkify(src);
   for (const lnk of links) {
     if (lnk && lnk.href && !seenHref.has(lnk.href)) {
       seenHref.add(lnk.href);
       allLinks.push(lnk);
     }
   }
-  if (tokens.length === 0) return html;
-  return html.replace(/\u0000CHCODE(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+
+  // 5. Stash bare <a> tags before applying emphasis so `_` or `*` inside URLs/attributes never transform
+  const withStashedLinks = linkedHtml.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, (aTag) => stash(aTag));
+
+  // 6. Apply bold, italic, and strikethrough on safely escaped text
+  let out = applyChatInlineEmphasis(withStashedLinks);
+
+  // 7. Restore tokens (two passes in case an escaped char or inline code sat inside a Markdown link label)
+  for (let pass = 0; pass < 2 && tokens.length > 0 && out.includes("\u0000CHMD"); pass++) {
+    out = out.replace(/\u0000CHMD(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] ?? "");
+  }
+  return out;
+}
+
+function splitMarkdownTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseMarkdownTableSeparator(line) {
+  if (!line || !line.includes("|")) return null;
+  const cells = splitMarkdownTableRow(line);
+  if (cells.length < 2 && !/^\s*\|/.test(line)) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    const c = cell.trim();
+    if (!/^:?-{3,}:?$/.test(c)) return null;
+    if (c.startsWith(":") && c.endsWith(":")) aligns.push("center");
+    else if (c.endsWith(":")) aligns.push("right");
+    else aligns.push("left");
+  }
+  return aligns.length > 0 ? aligns : null;
+}
+
+function isMarkdownBlockStart(lines, i) {
+  const line = lines[i];
+  if (line === undefined) return false;
+  if (/^[ \t]*$/.test(line)) return true;
+  if (/^ {0,3}#{1,6}[ \t]+\S/.test(line)) return true;
+  if (/^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line)) return true;
+  if (/^ {0,3}>/.test(line)) return true;
+  if (/^[ \t]*[-*+][ \t]+\S/.test(line)) return true;
+  if (/^[ \t]*\d{1,4}[.)][ \t]+\S/.test(line)) return true;
+  if (line.includes("|") && i + 1 < lines.length && parseMarkdownTableSeparator(lines[i + 1])) {
+    return true;
+  }
+  return false;
+}
+
+function parseMarkdownListBlock(lines, startIdx, allLinks, seenHref) {
+  const listMatchRe = /^([ \t]*)(?:([-*+])|(\d{1,4})[.)])[ \t]+([\s\S]*)$/;
+  const firstMatch = lines[startIdx].match(listMatchRe);
+  if (!firstMatch) return null;
+
+  const normalizeIndent = (ws) => ws.replace(/\t/g, "  ").length;
+  const rootIndent = normalizeIndent(firstMatch[1]);
+  const rootOrdered = Boolean(firstMatch[3]);
+  const items = [];
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^[ \t]*$/.test(line)) break;
+    const m = line.match(listMatchRe);
+    if (!m) break;
+    const indent = normalizeIndent(m[1]);
+    const isOrdered = Boolean(m[3]);
+    if (indent < rootIndent) break;
+    if (indent === rootIndent && isOrdered !== rootOrdered) break;
+    items.push({
+      indent,
+      ordered: isOrdered,
+      startNum: isOrdered ? Number(m[3]) : 1,
+      raw: m[4],
+    });
+    i++;
+  }
+
+  // Render flat-or-nested list recursively by indent depth
+  const renderLevel = (idx, baseIndent) => {
+    const ordered = items[idx].ordered;
+    const tag = ordered ? "ol" : "ul";
+    const startAttr = ordered && items[idx].startNum !== 1 ? ` start="${items[idx].startNum}"` : "";
+    const liHtml = [];
+    let cur = idx;
+
+    while (cur < items.length) {
+      const it = items[cur];
+      if (it.indent < baseIndent) break;
+      if (it.indent === baseIndent && it.ordered !== ordered) break;
+
+      let contentHtml = "";
+      let liClass = "chat-md-li";
+      const taskMatch = !ordered ? it.raw.match(/^\[([ xX])\][ \t]+([\s\S]*)$/) : null;
+      if (taskMatch) {
+        const checked = taskMatch[1].toLowerCase() === "x";
+        liClass += " is-task";
+        contentHtml =
+          `<span class="chat-md-check${checked ? " is-checked" : ""}" aria-label="${checked ? "checked" : "unchecked"}">${checked ? "✓" : ""}</span>` +
+          `<span class="chat-md-task-text">${formatChatInlineMarkdown(taskMatch[2], allLinks, seenHref)}</span>`;
+      } else {
+        contentHtml = formatChatInlineMarkdown(it.raw, allLinks, seenHref);
+      }
+
+      cur++;
+      let nestedHtml = "";
+      while (cur < items.length && items[cur].indent > baseIndent) {
+        const sub = renderLevel(cur, items[cur].indent);
+        nestedHtml += sub.html;
+        cur = sub.next;
+      }
+      liHtml.push(`<li class="${liClass}">${contentHtml}${nestedHtml}</li>`);
+    }
+
+    return {
+      html: `<${tag} class="chat-md-list is-${tag}"${startAttr}>${liHtml.join("")}</${tag}>`,
+      next: cur,
+    };
+  };
+
+  const rendered = renderLevel(0, rootIndent);
+  return { html: rendered.html, nextIdx: i };
+}
+
+function renderMarkdownBlocks(lines, allLinks, seenHref, { wrapSingleParagraph = false, depth = 0 } = {}) {
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^[ \t]*$/.test(line)) {
+      i++;
+      continue;
+    }
+
+    // 1. ATX Heading (# .. ######)
+    const headingMatch = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+    if (headingMatch) {
+      const level = Math.min(4, headingMatch[1].length);
+      const tag = `h${Math.min(6, level + 2)}`;
+      const inner = formatChatInlineMarkdown(headingMatch[2].trim(), allLinks, seenHref);
+      blocks.push({
+        kind: "block",
+        html: `<${tag} class="chat-md-h chat-md-h${level}">${inner}</${tag}>`,
+      });
+      i++;
+      continue;
+    }
+
+    // 2. Horizontal Rule (---, ***, ___)
+    if (/^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line)) {
+      blocks.push({ kind: "block", html: '<hr class="chat-md-hr" />' });
+      i++;
+      continue;
+    }
+
+    // 3. GFM Table
+    if (line.includes("|") && i + 1 < lines.length) {
+      const aligns = parseMarkdownTableSeparator(lines[i + 1]);
+      if (aligns) {
+        const headerCells = splitMarkdownTableRow(line);
+        const colCount = Math.max(headerCells.length, aligns.length);
+        const thHtml = [];
+        for (let c = 0; c < colCount; c++) {
+          const align = aligns[c] || "left";
+          const alignCls = align !== "left" ? ` style="text-align:${align}"` : "";
+          thHtml.push(`<th${alignCls}>${formatChatInlineMarkdown(headerCells[c] || "", allLinks, seenHref)}</th>`);
+        }
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].includes("|") && !/^[ \t]*$/.test(lines[i])) {
+          const rowCells = splitMarkdownTableRow(lines[i]);
+          const tdHtml = [];
+          for (let c = 0; c < colCount; c++) {
+            const align = aligns[c] || "left";
+            const alignCls = align !== "left" ? ` style="text-align:${align}"` : "";
+            tdHtml.push(`<td${alignCls}>${formatChatInlineMarkdown(rowCells[c] || "", allLinks, seenHref)}</td>`);
+          }
+          bodyRows.push(`<tr>${tdHtml.join("")}</tr>`);
+          i++;
+        }
+        const tbodyHtml = bodyRows.length > 0 ? `<tbody>${bodyRows.join("")}</tbody>` : "";
+        blocks.push({
+          kind: "block",
+          html: `<div class="chat-md-table-wrap"><table class="chat-md-table"><thead><tr>${thHtml.join("")}</tr></thead>${tbodyHtml}</table></div>`,
+        });
+        continue;
+      }
+    }
+
+    // 4. Blockquote (> ...)
+    if (/^ {0,3}>/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^ {0,3}>/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^ {0,3}>[ \t]?/, ""));
+        i++;
+      }
+      const innerHtml =
+        depth < 4
+          ? renderMarkdownBlocks(quoteLines, allLinks, seenHref, {
+              wrapSingleParagraph: true,
+              depth: depth + 1,
+            }).html
+          : quoteLines.map((l) => formatChatInlineMarkdown(l, allLinks, seenHref)).join("<br>");
+      blocks.push({
+        kind: "block",
+        html: `<blockquote class="chat-md-quote">${innerHtml}</blockquote>`,
+      });
+      continue;
+    }
+
+    // 5. Lists (unordered, ordered, nested, task lists)
+    if (/^[ \t]*(?:[-*+]|\d{1,4}[.)])[ \t]+\S/.test(line)) {
+      const listParsed = parseMarkdownListBlock(lines, i, allLinks, seenHref);
+      if (listParsed) {
+        blocks.push({ kind: "block", html: listParsed.html });
+        i = listParsed.nextIdx;
+        continue;
+      }
+    }
+
+    // 6. Paragraph lines (until blank line or next block construct)
+    const paraLines = [];
+    while (i < lines.length) {
+      if (paraLines.length > 0 && isMarkdownBlockStart(lines, i)) break;
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const inlineHtml = paraLines
+      .map((l) => formatChatInlineMarkdown(l, allLinks, seenHref))
+      .join("<br>");
+    blocks.push({ kind: "para", html: inlineHtml });
+  }
+
+  const hasBlock = blocks.some((b) => b.kind === "block") || blocks.length > 1;
+  if (!hasBlock && !wrapSingleParagraph) {
+    return { html: blocks.length === 1 ? blocks[0].html : "", hasBlocks: false };
+  }
+  const html = blocks
+    .map((b) => (b.kind === "para" ? `<p class="chat-md-p">${b.html}</p>` : b.html))
+    .join("");
+  return { html, hasBlocks: blocks.length > 0 };
 }
 
 /**
- * Formats a regular chat message payload with XSS-safe syntax-highlighted Markdown fenced
- * code blocks (``` or ~~~) and inline `code`, while preserving URL linkification and Watch
- * Together / link card extraction strictly outside code blocks.
+ * Formats a chat message payload with XSS-safe Markdown:
+ * - Fenced syntax-highlighted code blocks (``` or ~~~) & inline `code`
+ * - Headings (# .. ####), bold, italic, strikethrough, [links](https://...), bare URLs
+ * - Bulleted, numbered, nested, and task lists (- [x] / - [ ])
+ * - Blockquotes (> ...), GFM tables (| a | b |), and horizontal rules (---)
+ * Strictly preserves URL & Watch Together link card extraction outside code blocks.
  */
 export function formatChatTextPayload(text) {
   const raw = String(text ?? "");
-  if (!raw.includes("`") && !raw.includes("~~~")) {
-    return extractAndLinkify(raw);
-  }
+  if (!raw) return { html: "", links: [] };
 
-  const segs = parseFencedCodeSegments(raw);
+  const segs =
+    raw.includes("`") || raw.includes("~~~")
+      ? parseFencedCodeSegments(raw)
+      : [{ type: "plain", value: raw.replace(/\r\n?/g, "\n") }];
+
+  const hasCodeBlock = segs.some((s) => s.type === "code");
   const allLinks = [];
   const seenHref = new Set();
   const out = [];
@@ -2446,7 +2782,13 @@ export function formatChatTextPayload(text) {
         val = val.slice(0, -1);
       }
       if (val) {
-        out.push(formatChatPlainSegment(val, allLinks, seenHref));
+        const lines = val.split("\n");
+        const rendered = renderMarkdownBlocks(lines, allLinks, seenHref, {
+          wrapSingleParagraph: hasCodeBlock,
+        });
+        if (rendered.html) {
+          out.push(rendered.html);
+        }
       }
     }
   }
@@ -19487,7 +19829,14 @@ export class P2PDirectApp {
       const prompt = isReply
         ? findPromptForAssistantReply(this.logMessages, m.id, m.payload.replyTo)
         : "";
-      let text = String(m.payload.text || "").replace(/\s+/g, " ").trim();
+      let text = String(m.payload.text || "")
+        .replace(/```[\s\S]*?```/g, "[code]")
+        .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)/gi, "$1")
+        .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+        .replace(/^[ \t]*>[ \t]?/gm, "")
+        .replace(/[*_~`]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
       if (!text) {
         const imgs = Array.isArray(m.payload.images) ? m.payload.images.length : 0;
         const vids = Array.isArray(m.payload.videos) ? m.payload.videos.length : 0;

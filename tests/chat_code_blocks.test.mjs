@@ -334,3 +334,92 @@ describe("Chat & Bot Markdown Code Blocks — fences, gutter, wrap, copy & XSS",
     }
   });
 });
+
+describe("Rich Chat Markdown — headings, emphasis, lists, tasks, tables, blockquotes, links & XSS", () => {
+  it("renders inline bold, italic, bold+italic, strikethrough, escaped chars, and leaves snake_case & math untouched", () => {
+    const { html } = formatChatTextPayload(
+      "**bold** and *italic* and ***both*** and ~~old~~ with `code_with_*stars*` plus snake_case_var and 2 * 3 * 4 and \\*literal\\*"
+    );
+    assert.match(html, /<strong>bold<\/strong>/);
+    assert.match(html, /<em>italic<\/em>/);
+    assert.match(html, /<strong><em>both<\/em><\/strong>/);
+    assert.match(html, /<del class="chat-md-del">old<\/del>/);
+    assert.match(html, /<code class="chat-inline-code">code_with_\*stars\*<\/code>/);
+    assert.match(html, /snake_case_var/);
+    assert.match(html, /2 \* 3 \* 4/);
+    assert.match(html, /\*literal\*/);
+    assert.doesNotMatch(html, /<em>case<\/em>/);
+  });
+
+  it("renders headings, nested lists, ordered lists, task lists, blockquotes, horizontal rules, and GFM tables cleanly", () => {
+    const md = [
+      "# Weather Briefing",
+      "## Today",
+      "",
+      "- **Morning:** Sunny",
+      "  - Temp: `18°C`",
+      "  - Wind: *light*",
+      "- [x] Open blinds",
+      "- [ ] Water plants",
+      "",
+      "1. First step",
+      "2. Second step",
+      "",
+      "> **Tip:** Bring a jacket later.",
+      "",
+      "---",
+      "",
+      "| City | Temp | Status |",
+      "| :--- | :---: | ---: |",
+      "| Berlin | **21°C** | Clear |",
+      "| Munich | `17°C` | *Cloudy* |",
+    ].join("\n");
+
+    const { html } = formatChatTextPayload(md);
+    assert.match(html, /<h3 class="chat-md-h chat-md-h1">Weather Briefing<\/h3>/);
+    assert.match(html, /<h4 class="chat-md-h chat-md-h2">Today<\/h4>/);
+    assert.match(html, /<ul class="chat-md-list is-ul">/);
+    assert.match(html, /<strong>Morning:<\/strong> Sunny<ul class="chat-md-list is-ul">/);
+    assert.match(html, /<li class="chat-md-li is-task"><span class="chat-md-check is-checked" aria-label="checked">✓<\/span>/);
+    assert.match(html, /<li class="chat-md-li is-task"><span class="chat-md-check" aria-label="unchecked"><\/span>/);
+    assert.match(html, /<ol class="chat-md-list is-ol"><li class="chat-md-li">First step<\/li><li class="chat-md-li">Second step<\/li><\/ol>/);
+    assert.match(html, /<blockquote class="chat-md-quote"><p class="chat-md-p"><strong>Tip:<\/strong> Bring a jacket later\.<\/p><\/blockquote>/);
+    assert.match(html, /<hr class="chat-md-hr" \/>/);
+    assert.match(html, /<div class="chat-md-table-wrap"><table class="chat-md-table">/);
+    assert.match(html, /<th style="text-align:center">Temp<\/th><th style="text-align:right">Status<\/th>/);
+    assert.match(html, /<td style="text-align:center"><strong>21°C<\/strong><\/td><td style="text-align:right">Clear<\/td>/);
+    assert.match(html, /<code class="chat-inline-code">17°C<\/code>/);
+  });
+
+  it("renders Markdown links with balanced parens, extracts them into link cards, preserves underscores in URLs, and blocks javascript:/XSS", () => {
+    const md = [
+      "See [Rust **Guide**](https://en.wikipedia.org/wiki/Rust_(programming_language)) and [Code `docs`](https://example.com/my_api_docs).",
+      "Bad: [click](javascript:alert(1)) <script>alert(1)</script>",
+      "### <img src=x onerror=alert(1)>",
+      "| <svg onload=alert(1)> | val |",
+      "| --- | --- |",
+      "| <a href=javascript:void(0)>x</a> | ok |",
+    ].join("\n");
+
+    const { html, links } = formatChatTextPayload(md);
+    assert.equal(links.length, 2);
+    assert.equal(links[0].href, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+    assert.equal(links[1].href, "https://example.com/my_api_docs");
+    assert.match(
+      html,
+      /<a class="chat-link" href="https:\/\/en\.wikipedia\.org\/wiki\/Rust_\(programming_language\)" target="_blank" rel="noopener noreferrer">Rust <strong>Guide<\/strong><\/a>/
+    );
+    assert.match(
+      html,
+      /<a class="chat-link" href="https:\/\/example\.com\/my_api_docs" target="_blank" rel="noopener noreferrer">Code <code class="chat-inline-code">docs<\/code><\/a>/
+    );
+    assert.doesNotMatch(html, /<a\b[^>]*href=["']?\s*javascript:/i);
+    assert.doesNotMatch(html, /<script\b/i);
+    assert.doesNotMatch(html, /<img\b/i);
+    assert.doesNotMatch(html, /<svg\b/i);
+    assert.doesNotMatch(html, /<[^>]+on(?:error|load)=/i);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(html, /&lt;svg onload=alert\(1\)&gt;/);
+  });
+});
