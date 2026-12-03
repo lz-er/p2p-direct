@@ -445,6 +445,36 @@ describe("Bot SDK Voice Assistant DSP — resamplePcm16 & VoiceRoomMixer", () =>
     mixer.pushPeerAudio("peer-b", b, 2000);
     const afterAllow = mixer.produceFrame(Date.now() + 1000);
     assert.equal(afterAllow.isSilence, true);
+
+    // Wake-word "awake" chime must NOT suppress user speech in VoiceRoomMixer,
+    // whereas real TTS speech (pushPcmBytes) MUST still suppress echo!
+    const bot = new P2PBot({ roomLink: "#room=placeholder", name: "AI" });
+    bot.inVoice = true;
+    bot.sendVoicePcm24k = () => 0;
+    const botMixer = bot.createVoiceMixer({ echoSuppression: true, echoTailMs: 350 });
+
+    bot.playChime("awake");
+    assert.equal(bot.isPlayingAudio(), true);
+    assert.equal(bot.isPlayingEchoAudio(), false);
+    assert.equal(botMixer.botSpeaking, false);
+    botMixer.pushPeerAudio("peer-leo", a, 1200);
+    const duringChime = botMixer.produceFrame(Date.now());
+    assert.equal(duringChime.suppressed, false, "awake chime must NEVER black out user mic right after wake word");
+    assert.equal(duringChime.isSilence, false);
+    assert.equal(duringChime.pcm[0], 1000);
+    bot.stopAudio();
+
+    // Now push real TTS speech -> echo suppression MUST activate cleanly
+    const ttsBuf = Buffer.alloc(VOICE_HD_OUT_FRAME_BYTES * 3, 1);
+    bot.pushPcmBytes(ttsBuf, { sampleRate: VOICE_HD_OUT_SAMPLE_RATE, channels: 1 });
+    assert.equal(bot.isPlayingEchoAudio(), true);
+    assert.equal(botMixer.botSpeaking, true);
+    botMixer.pushPeerAudio("peer-leo", a, 1200);
+    const duringTts = botMixer.produceFrame(Date.now());
+    assert.equal(duringTts.suppressed, true, "real TTS audio must still suppress echo");
+    assert.equal(duringTts.pcm[0], 0);
+    bot.stopAudio();
+    botMixer.destroy();
   });
 
   it("absorbs WebRTC jitter with jitterBufferFrames=3, applies decay on underrun, and flushes short trailing bursts", () => {

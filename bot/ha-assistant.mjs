@@ -1849,8 +1849,11 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       else this.mixer.unlockSpeaker();
     }
     if (speakerName) this.lastSpeaker = speakerName;
+    if (this.mixer) {
+      this.mixer.botSpokeUntilMs = 0;
+    }
     if (this.bot) {
-      this.bot.playChime("awake");
+      this.bot.playChime("awake", { suppressEcho: false });
     }
     const started = this.wyoming.triggerListenNow({ wakeWordName: "button" });
     this._pushLog("action", speakerName || "Button", "Listening now...");
@@ -2055,18 +2058,22 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     });
     this.wyoming.on("wakeDetected", ({ name }) => {
       if (this.mixer) {
+        this.mixer.botSpokeUntilMs = 0;
         this.mixer.lockToLastActiveSpeaker(2500);
         this.lastSpeaker = this.mixer.lastActivePeerName || this.lastSpeaker;
       }
       if (this.bot && !this.muted) {
-        this.bot.playChime("awake");
+        this.bot.playChime("awake", { suppressEcho: false });
       }
       this._pushLog("wake", this.lastSpeaker || "Voice", `Wake word detected (${name})`);
       this.syncChatCard(true);
     });
     this.wyoming.on("continueConversation", () => {
+      if (this.mixer) {
+        this.mixer.botSpokeUntilMs = 0;
+      }
       if (this.bot && !this.muted) {
-        this.bot.playChime("awake");
+        this.bot.playChime("awake", { suppressEcho: false });
       }
       this.syncChatCard(false);
     });

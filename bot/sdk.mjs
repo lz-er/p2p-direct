@@ -789,10 +789,12 @@ export class VoiceRoomMixer extends EventEmitter {
     this.nextTickAt = 0;
 
     this._onVoiceAudio = (ev) => this.pushPeerAudio(ev.peerId, ev.pcm, ev.rms);
-    this._onAudioStart = () => {
+    this._onAudioStart = (meta) => {
+      if (meta && meta.suppressEcho === false) return;
       this.botSpeaking = true;
     };
-    this._onAudioEnd = () => {
+    this._onAudioEnd = (meta) => {
+      if (meta && meta.suppressEcho === false) return;
       this.botSpeaking = false;
       this.botSpokeUntilMs = Date.now() + this.echoTailMs;
     };
@@ -912,9 +914,14 @@ export class VoiceRoomMixer extends EventEmitter {
    * Produces a single 20ms mixed 16 kHz mono Int16LE frame immediately (also useful for deterministic unit tests).
    */
   produceFrame(nowMs = Date.now()) {
+    const botPlayingEchoAudio = this.bot
+      ? typeof this.bot.isPlayingEchoAudio === "function"
+        ? this.bot.isPlayingEchoAudio()
+        : this.bot.isPlayingAudio()
+      : false;
     const suppressed =
       this.echoSuppression &&
-      (this.botSpeaking || (this.bot && this.bot.isPlayingAudio()) || nowMs < this.botSpokeUntilMs);
+      (this.botSpeaking || botPlayingEchoAudio || nowMs < this.botSpokeUntilMs);
 
     const mixed = new Int16Array(VOICE_FRAME_SAMPLES);
     const activePeerIds = [];
@@ -1165,11 +1172,16 @@ export class P2PBot extends EventEmitter {
     this._voiceV2TxSamples = 0;
     this._voiceV2TxBuf = new Uint8Array(VOICE_V2_HEADER_BYTES + VOICE_HD_OUT_FRAME_BYTES);
 
+    this._suppressEchoAudio = true;
     this.pacer = new VoiceAudioPacer({
       sampleRate: VOICE_HD_OUT_SAMPLE_RATE,
       onFrame: (int16) => this.sendVoicePcm24k(int16),
-      onStart: () => this.emit("audioStart"),
-      onDrain: () => this.emit("audioEnd"),
+      onStart: () => this.emit("audioStart", { suppressEcho: this._suppressEchoAudio }),
+      onDrain: () => {
+        const suppressEcho = this._suppressEchoAudio;
+        this._suppressEchoAudio = true;
+        this.emit("audioEnd", { suppressEcho });
+      },
       gain: 1.0,
     });
   }
@@ -1713,6 +1725,7 @@ export class P2PBot extends EventEmitter {
     if (!this.inVoice) {
       this.joinVoice({ muted: false });
     }
+    this._suppressEchoAudio = true;
     const pcm24k = this._txResampler.push(buf, { sampleRate, channels });
     if (pcm24k.length > 0) {
       this.pacer.pushBytes(pcm24k);
@@ -1731,6 +1744,14 @@ export class P2PBot extends EventEmitter {
 
   isPlayingAudio() {
     return this.pacer.isActive();
+  }
+
+  /**
+   * Returns true only while streaming echo-suppressing speech/media (excludes short UI chimes
+   * like the wake-word "awake" chime so user speech right after wake detection is never muted).
+   */
+  isPlayingEchoAudio() {
+    return this.isPlayingAudio() && this._suppressEchoAudio !== false;
   }
 
   /**
@@ -1760,6 +1781,7 @@ export class P2PBot extends EventEmitter {
     this._txResampler.reset();
     this._v1FallbackResampler.reset();
     this.pacer.stop();
+    this._suppressEchoAudio = true;
   }
 
   /**
@@ -1771,6 +1793,7 @@ export class P2PBot extends EventEmitter {
       this.joinVoice({ muted: false });
     }
     this.stopAudio();
+    this._suppressEchoAudio = true;
     this.setAudioGain(gain);
 
     const args = [
@@ -1826,8 +1849,10 @@ export class P2PBot extends EventEmitter {
 
   /**
    * Plays a crisp built-in assistant chime ("awake" | "done" | "timer" | "error") with zero audio files.
+   * Defaults to `suppressEcho: false` so short UI chimes (especially the wake-word "awake" chime)
+   * never mute/zero incoming user speech right as STT starts listening.
    */
-  playChime(kind = "awake", { amplitude = 0.22 } = {}) {
+  playChime(kind = "awake", { amplitude = 0.22, suppressEcho = false } = {}) {
     const presets = {
       awake: [
         { freqHz: 587.33, durationMs: 85 },
@@ -1850,17 +1875,18 @@ export class P2PBot extends EventEmitter {
       ],
     };
     const notes = presets[String(kind || "").toLowerCase()] || presets.awake;
-    return this.playMelody(notes, { amplitude });
+    return this.playMelody(notes, { amplitude, suppressEcho });
   }
 
   /**
    * Streams a sequence of `{ freqHz, durationMs }` synth notes into voice chat (great for chimes & demos).
    */
-  playMelody(notes, { amplitude = 0.25 } = {}) {
+  playMelody(notes, { amplitude = 0.25, suppressEcho = true } = {}) {
     if (!this.inVoice) {
       this.joinVoice({ muted: false });
     }
     this.stopAudio();
+    this._suppressEchoAudio = Boolean(suppressEcho);
     this.setAudioGain(1.0);
 
     const chunks = [];
