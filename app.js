@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v44";
+export const APP_VERSION = "v45";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -2624,11 +2624,28 @@ export function parseLastExchangeBlock(blk) {
 }
 
 /**
- * Returns true if a chat/bot message belongs to the AI assistant view (bot card, /ai prompts,
- * or AI responses).
+ * Returns true if a CRDT log message is a background state/control record that should NOT be
+ * rendered as a visible persistent card in the chat feed (e.g., the AI assistant's state record,
+ * whose controls already live in the voice channel, room timers bar, and composer).
+ * Still kept in `this.logMessages` so `detectRoomAssistant`, `extractPeerVoiceControls`,
+ * `extractActiveRoomTimers`, and Raw JSON inspection work seamlessly (including with legacy bots).
+ */
+export function isHiddenChatMessage(m) {
+  if (!m || typeof m !== "object") return false;
+  if (m.type !== "bot" && m.type !== "bot_message") return false;
+  const payload = m.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  if (payload.chatHidden === true) return true;
+  return isAssistantBotCard(payload);
+}
+
+/**
+ * Returns true if a visible chat/bot message belongs to the AI assistant view
+ * (`/ai` prompts and AI responses). Hidden background AI state records are excluded.
  */
 export function isAiRelatedMessage(m, assistantPeerId = "") {
   if (!m || typeof m !== "object" || m.deleted) return false;
+  if (isHiddenChatMessage(m)) return false;
   if (m.type === "bot" || m.type === "bot_message") {
     if (assistantPeerId && m.author === assistantPeerId) return true;
     return isAssistantBotCard(m.payload);
@@ -2843,14 +2860,6 @@ export function getSlashCommandSuggestions(
         submit: true,
         icon: "mic",
         keywords: ["/listen"],
-      },
-      {
-        command: "/ai",
-        label: "/ai",
-        desc: `Show or refresh ${name} status card`,
-        submit: true,
-        icon: "refresh",
-        keywords: ["/ai", "/assist", "/ha"],
       }
     );
   }
@@ -19421,7 +19430,7 @@ export class P2PDirectApp {
     if (!this.pinnedMessageIds || this.pinnedMessageIds.size === 0) return [];
     const byId = new Map();
     for (const m of this.logMessages) {
-      if (m && m.id && !m.deleted) byId.set(m.id, m);
+      if (m && m.id && !m.deleted && !isHiddenChatMessage(m)) byId.set(m.id, m);
     }
     const out = [];
     let pruned = false;
@@ -19466,7 +19475,7 @@ export class P2PDirectApp {
       aiBtn.innerHTML = `${aiIcon}<span>AI${countText}</span>`;
       aiBtn.title = aiActive
         ? "Showing AI messages — click to show all chat"
-        : "Filter chat to show AI card, /ai prompts, and AI responses";
+        : "Filter chat to show /ai prompts and AI responses";
     }
 
     const pinnedList = this._getValidPinnedMessages();
@@ -21712,7 +21721,11 @@ export class P2PDirectApp {
   renderTypeFilterOptions() {
     const select = this.el["log-type-filter"];
     const current = select.value;
-    const typeSet = new Set(this.logMessages.map((m) => m.type));
+    const typeSet = new Set(
+      this.logMessages
+        .filter((m) => this.rawJsonMode || !isHiddenChatMessage(m))
+        .map((m) => m.type)
+    );
     if (this.advancedMode && this.rawJsonMode && this.wasm) {
       try {
         const rawRes = this.wasm.call({ cmd: "get_raw_log", compactMedia: true });
@@ -24448,7 +24461,8 @@ export class P2PDirectApp {
       return;
     }
 
-    const filtered = this.logMessages.filter((m) => {
+    const visibleMessages = this.logMessages.filter((m) => !isHiddenChatMessage(m));
+    const filtered = visibleMessages.filter((m) => {
       if (chatFilter === "ai" && !isAiRelatedMessage(m, assistantPeerId)) return false;
       if (chatFilter === "pinned" && !this.pinnedMessageIds.has(m.id)) return false;
       if (typeFilter && m.type !== typeFilter) return false;
@@ -24481,7 +24495,8 @@ export class P2PDirectApp {
     });
 
     if (filtered.length === 0) {
-      if (this.logMessages.length === 0) {
+      const noActiveFilters = chatFilter === "all" && !typeFilter && !query;
+      if (visibleMessages.length === 0 && noActiveFilters) {
         this._revokeAllMediaUrls();
         if (this.logRenderState.mode === "empty" && this.logRenderState.key === "empty:none") {
           return;
@@ -24490,7 +24505,12 @@ export class P2PDirectApp {
         this.logRenderState = { mode: "empty", key: "empty:none" };
         return;
       }
-      const emptyText = "No messages match your current filter.";
+      const emptyText =
+        chatFilter === "ai"
+          ? "No AI messages yet. Type /ai to ask."
+          : chatFilter === "pinned"
+            ? "No pinned messages."
+            : "No messages match your current filter.";
       const emptyKey = `empty:${emptyText}`;
       if (this.logRenderState.mode === "empty" && this.logRenderState.key === emptyKey) {
         return;

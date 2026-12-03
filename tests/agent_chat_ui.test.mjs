@@ -8,10 +8,13 @@ const {
   parseChatCommandPrefix,
   getSlashCommandSuggestions,
   isAssistantBotCard,
+  isHiddenChatMessage,
   normalizeAssistantCardPayload,
   parseLastExchangeBlock,
   isAiRelatedMessage,
   findPromptForAssistantReply,
+  extractPeerVoiceControls,
+  extractActiveRoomTimers,
 } = await import("../app.js");
 import { readFileSync } from "node:fs";
 
@@ -162,7 +165,7 @@ describe("Agent Chat UI — parseChatCommandPrefix & getSlashCommandSuggestions"
     const assistant = { peerId: "bot-ha", name: "Home Assistant", pipelineName: "Assist LLM", wakeWordLabel: "Alexa" };
 
     const all = getSlashCommandSuggestions("/", { assistant, warframeEnabled: false });
-    assert.equal(all.length, 3);
+    assert.equal(all.length, 2);
     assert.equal(all[0].command, "/ai ");
     assert.equal(all[0].label, "/ai <message>");
     assert.equal(all[0].submit, false);
@@ -171,14 +174,12 @@ describe("Agent Chat UI — parseChatCommandPrefix & getSlashCommandSuggestions"
     assert.doesNotMatch(all[0].desc, /Home Assistant/i);
     assert.equal(all[1].command, "/listen");
     assert.equal(all[1].submit, true);
-    assert.equal(all[2].command, "/ai");
-    assert.equal(all[2].submit, true);
 
     const aOnly = getSlashCommandSuggestions("/a", { assistant });
-    assert.deepEqual(aOnly.map((x) => x.command), ["/ai ", "/ai"]);
+    assert.deepEqual(aOnly.map((x) => x.command), ["/ai "]);
 
     const aiOnly = getSlashCommandSuggestions("/ai", { assistant });
-    assert.deepEqual(aiOnly.map((x) => x.command), ["/ai ", "/ai"]);
+    assert.deepEqual(aiOnly.map((x) => x.command), ["/ai "]);
 
     const lOnly = getSlashCommandSuggestions("/l", { assistant });
     assert.deepEqual(lOnly.map((x) => x.command), ["/listen"]);
@@ -553,15 +554,18 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
     app.logMessages = [mCard, mNormal, mPrompt, mReply];
     app._detectedAssistant = detectRoomAssistant(app.logMessages, app.status.peers);
 
-    assert.equal(isAiRelatedMessage(mCard, "bot-ai"), true);
+    assert.equal(isHiddenChatMessage(mCard), true);
+    assert.equal(isHiddenChatMessage(mNormal), false);
+    assert.equal(isHiddenChatMessage(mReply), false);
+    assert.equal(isAiRelatedMessage(mCard, "bot-ai"), false);
     assert.equal(isAiRelatedMessage(mNormal, "bot-ai"), false);
     assert.equal(isAiRelatedMessage(mPrompt, "bot-ai"), true);
     assert.equal(isAiRelatedMessage(mReply, "bot-ai"), true);
 
-    // Filter pills update cleanly
+    // Filter pills update cleanly (hidden AI control card does NOT inflate AI message count)
     app.renderChatFilterPills();
     assert.equal(app.el["btn-chat-ai-filter"].classList.contains("hidden"), false);
-    assert.match(app.el["btn-chat-ai-filter"].innerHTML, /AI · 3/);
+    assert.match(app.el["btn-chat-ai-filter"].innerHTML, /AI · 2/);
     assert.equal(app.el["btn-chat-pinned-filter"].classList.contains("hidden"), true);
 
     app.renderLog = () => {};
@@ -590,6 +594,93 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
     assert.equal(app.pinnedMessageIds.has("m-a"), false);
     assert.equal(app.el["chat-pinned-bar"].classList.contains("hidden"), true);
     assert.equal(app.chatFilter, "all");
+  });
+
+  it("hides persistent AI state cards from chat feed while preserving voiceControls, room timers, and /ai composer detection", () => {
+    const legacyAiStateMsg = {
+      id: "m-ai-state",
+      type: "bot",
+      author: "bot-ai",
+      authorName: "Home Assistant",
+      ts: 1000,
+      payload: {
+        subtitle: "HOME ASSISTANT VOICE",
+        title: "Home Assistant",
+        assistantMeta: { pipelineName: "Assist LLM", wakeWordLabel: "Hey Jarvis", commands: ["/ai", "/listen"] },
+        voiceControls: {
+          status: "Hey Jarvis",
+          statusIcon: "bolt",
+          statusTone: "cobalt",
+          activity: "idle",
+          buttons: [{ id: "ha:listen", label: "Listen Now", icon: "mic", style: "primary" }],
+        },
+        timers: [
+          {
+            id: "t-1",
+            label: "Pasta",
+            totalSec: 300,
+            remainingSec: 250,
+            endsAtMs: Date.now() + 250_000,
+            paused: false,
+            color: "cobalt",
+          },
+        ],
+      },
+    };
+    const otherBotMsg = {
+      id: "m-wf",
+      type: "bot",
+      author: "bot-wf",
+      authorName: "Warframe",
+      ts: 2000,
+      payload: { title: "Warframe Worldstate", subtitle: "LIVE" },
+    };
+
+    assert.equal(isHiddenChatMessage(legacyAiStateMsg), true);
+    assert.equal(isHiddenChatMessage(otherBotMsg), false);
+
+    // Voice controls, room timers, and /ai assistant detection STILL read from the background state message
+    const peers = [{ peerId: "bot-ai", authorName: "Home Assistant", isBot: true, inVoice: true }];
+    const detected = detectRoomAssistant([legacyAiStateMsg], peers);
+    assert.ok(detected);
+    assert.equal(detected.peerId, "bot-ai");
+    assert.equal(detected.wakeWordLabel, "Hey Jarvis");
+    const vc = extractPeerVoiceControls([legacyAiStateMsg], "bot-ai");
+    assert.ok(vc);
+    assert.equal(vc.buttons[0].id, "ha:listen");
+    const timers = extractActiveRoomTimers([legacyAiStateMsg]);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].label, "Pasta");
+
+    // renderLog() with ONLY the hidden AI state card renders an empty chat (not a card and not a filter error)
+    const app = new P2PDirectApp();
+    const feedEl = { innerHTML: "stale", children: [], scrollHeight: 0, scrollTop: 0, clientHeight: 0 };
+    app.el = {
+      "log-feed": feedEl,
+      "log-search-input": { value: "" },
+      "log-type-filter": { value: "" },
+      "btn-chat-ai-filter": { innerHTML: "", title: "", classList: createMockClassList(["hidden"]), setAttribute() {} },
+      "btn-chat-pinned-filter": { innerHTML: "", title: "", classList: createMockClassList(["hidden"]), setAttribute() {} },
+      "chat-pinned-bar": { classList: createMockClassList(["hidden"]) },
+      "chat-pinned-count": { textContent: "0" },
+      "btn-chat-pinned-toggle": { textContent: "Hide", setAttribute() {} },
+      "chat-pinned-list": { innerHTML: "", classList: createMockClassList(), querySelectorAll: () => [] },
+    };
+    app.syncWarframeUiStatus = () => {};
+    app.syncBuiltinBotsUiStatus = () => {};
+    app.status = { peerId: "self", authorName: "leo", peers };
+    app.logMessages = [legacyAiStateMsg];
+    app._detectedAssistant = detected;
+
+    app.renderLog();
+    assert.equal(feedEl.innerHTML, "");
+    assert.equal(app.el["btn-chat-ai-filter"].classList.contains("hidden"), false);
+    assert.doesNotMatch(app.el["btn-chat-ai-filter"].innerHTML, /· 1/);
+
+    // Switching to AI filter when there are no AI chat messages yet shows a clean prompt
+    app.chatFilter = "ai";
+    app.renderLog();
+    assert.match(feedEl.innerHTML, /No AI messages yet\. Type \/ai to ask\./);
   });
 
   it("preserves remote peers' Muted visibility while deafened, links deafen/mute cleanly, and keeps .tile-mute-btn fixed-width", () => {

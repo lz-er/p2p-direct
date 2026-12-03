@@ -2079,9 +2079,32 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       this.syncChatCard(true);
     });
     this.wyoming.on("handled", ({ text }) => {
-      if (text) {
-        this.lastReply = text;
-        this._pushLog("assistant", this.options.name || "AI", text);
+      const cleanText = String(text || "").trim();
+      if (cleanText) {
+        this.lastReply = cleanText;
+        this._pushLog("assistant", this.options.name || "AI", cleanText);
+        if (this.bot && this.roomState === "connected") {
+          const cleanLabel =
+            this.pipelineName && !/^(home assistant|assist)$/i.test(this.pipelineName.trim())
+              ? this.pipelineName
+              : "AI";
+          const replyMeta = {
+            toName: this.lastSpeaker || "Voice",
+            botName: this.options.name,
+            label: cleanLabel,
+            pipeline: this.pipelineName || "",
+            spoken: !this.muted,
+            prompt: this.lastTranscript || "",
+          };
+          const chunks = splitChatChunks(cleanText, 12000);
+          for (let i = 0; i < chunks.length; i++) {
+            const payload =
+              i === 0
+                ? { text: chunks[i], replyTo: replyMeta, assistant: true }
+                : { text: chunks[i], assistant: true };
+            this.bot.sendRaw("chat", payload);
+          }
+        }
       }
       this.syncChatCard(true);
     });
@@ -2173,7 +2196,6 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       lower === "/ha" ||
       lower === "!ha"
     ) {
-      this.controlMsgId = null;
       this.syncChatCard(true);
     } else if (lower === "/listen" || lower === "!listen" || lower === "/ask" || lower === "!ask") {
       this.triggerListenNow({ speakerPeerId: msg.author, speakerName: msg.authorName });
@@ -2481,6 +2503,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
         : "Say wake word, click Listen Now, or type /ai <msg>";
 
     return {
+      chatHidden: true,
       subtitle: "AI VOICE",
       title: this.options.name,
       icon: "ai",

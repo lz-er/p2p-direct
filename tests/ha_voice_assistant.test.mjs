@@ -941,6 +941,7 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         commandText: "",
       });
       const card = assistant.buildChatCard();
+      assert.equal(card.chatHidden, true);
       assert.equal(card.icon, "ai");
       assert.equal(card.subtitle, "AI VOICE");
       assert.equal(card.blocks.some((b) => b.type === "input"), false);
@@ -2173,6 +2174,20 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         prompt: "Turn on the desk lamp",
       });
 
+      // 3a. Voice Q&A (wyoming transcript + handled) also posts a normal AI chat reply with repeated prompt
+      const sendsBeforeVoice = rawChatSends.length;
+      assistant.lastSpeaker = "Alice";
+      assistant.wyoming.emit("transcript", { text: "What time is it?" });
+      assistant.wyoming.emit("handled", { text: "It is 8:35 AM." });
+      assert.equal(rawChatSends.length, sendsBeforeVoice + 1);
+      const voiceChat = rawChatSends[rawChatSends.length - 1];
+      assert.equal(voiceChat.type, "chat");
+      assert.equal(voiceChat.payload.assistant, true);
+      assert.equal(voiceChat.payload.text, "It is 8:35 AM.");
+      assert.equal(voiceChat.payload.replyTo.prompt, "What time is it?");
+      assert.equal(voiceChat.payload.replyTo.toName, "Alice");
+      assert.equal(voiceChat.payload.replyTo.spoken, true);
+
       // 3b. In-flight askText() transitions voiceControls.activity: idle -> thinking -> idle (even for overlapping calls & when muted)
       assert.equal(assistant.buildChatCard().voiceControls.activity, "idle");
       assert.equal(assistant.getApiState().thinking, false);
@@ -2283,13 +2298,15 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
       assert.equal(listenTriggers, 1);
 
       const cardsBeforeAi = cardSent;
+      const updatesBeforeAi = cardUpdates.length;
       assistant._onRoomMessage({
         type: "chat",
         author: "peer-alice",
         authorName: "Alice",
         payload: { text: "/ai" },
       });
-      assert.equal(cardSent, cardsBeforeAi + 1);
+      assert.equal(cardSent, cardsBeforeAi);
+      assert.equal(cardUpdates.length, updatesBeforeAi + 1);
 
       assistant._onRoomMessage({
         type: "chat",
@@ -2297,7 +2314,8 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
         authorName: "Alice",
         payload: { text: "/ha" },
       });
-      assert.equal(cardSent, cardsBeforeAi + 2);
+      assert.equal(cardSent, cardsBeforeAi);
+      assert.equal(cardUpdates.length, updatesBeforeAi + 2);
 
       mode = "wav";
       pipelineRequests.length = 0;
