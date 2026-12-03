@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v47";
+export const APP_VERSION = "v48";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -9231,6 +9231,7 @@ export class P2PDirectApp {
           msg.fromPubKey,
           false,
           null,
+          true,
           true
         );
       };
@@ -15235,6 +15236,7 @@ export class P2PDirectApp {
           msg.pk,
           false,
           null,
+          true,
           true
         );
       };
@@ -15665,6 +15667,7 @@ export class P2PDirectApp {
           sig.pubKey,
           false,
           null,
+          true,
           true
         );
       };
@@ -18090,15 +18093,25 @@ export class P2PDirectApp {
     peerPubKey,
     viaAutoMesh,
     introducedBy,
-    replaceExisting = false
+    replaceExisting = false,
+    isAnswerer = false
   ) {
+    let opened = false;
     let closed = false;
     let disconnectTimer = null;
+    let openDeferTimer = null;
 
     const clearDisconnectTimer = () => {
       if (disconnectTimer) {
         clearTimeout(disconnectTimer);
         disconnectTimer = null;
+      }
+    };
+
+    const clearOpenDeferTimer = () => {
+      if (openDeferTimer) {
+        clearTimeout(openDeferTimer);
+        openDeferTimer = null;
       }
     };
 
@@ -18164,7 +18177,9 @@ export class P2PDirectApp {
     }
 
     const handleOpen = () => {
-      if (closed || peerEntry.superseded) return;
+      if (opened || closed || peerEntry.superseded) return;
+      opened = true;
+      clearOpenDeferTimer();
       this.clearPeerRelayNeeded(peerId);
       this._clearPeerHopPending(peerId);
       const existing = this.directPeers.get(peerId);
@@ -18175,6 +18190,7 @@ export class P2PDirectApp {
       if (existing && existing.dc !== dc) {
         // Strictly enforce Direct > Peer-Hop > Relay: never downgrade an open higher-priority channel
         if (existing.dc?.readyState === "open" && !canReplaceTransport(existing.transport, transport)) {
+          peerEntry.superseded = true;
           try {
             if (transport === "relay" || transport === "peer-hop") {
               dc.close(true);
@@ -18205,6 +18221,7 @@ export class P2PDirectApp {
         ) {
           const recentlyActive = Date.now() - (existing.lastActivityMs || 0) < 12_000;
           if (recentlyActive) {
+            peerEntry.superseded = true;
             try {
               if (transport === "relay" || transport === "peer-hop") {
                 dc.close(true);
@@ -18304,11 +18321,6 @@ export class P2PDirectApp {
       }
       this.directPeers.set(peerId, peerEntry);
 
-      if (transport === "direct") {
-        this._broadcastDirectNeighborsToDirectPeers();
-        this._retryBlockedPeersWithPeerHop();
-      }
-
       if (typeof pc.getStats === "function") {
         pc.getStats()
           .then((stats) => {
@@ -18345,6 +18357,10 @@ export class P2PDirectApp {
       if (upgradingFromLower || switchingHopMediator) {
         // Keep existing WASM X25519 + ChaCha20-Poly1305 session and monotonic counters alive
         // for a zero-drop seamless upgrade (Peer-Hop / Relay → Direct P2P, or Relay → Peer-Hop).
+        if (transport === "direct") {
+          this._broadcastDirectNeighborsToDirectPeers();
+          this._retryBlockedPeersWithPeerHop();
+        }
         this.reconcileHostSignalingRole();
         this.renderPeers();
         this.renderTopology();
@@ -18367,6 +18383,10 @@ export class P2PDirectApp {
       });
       this.status = res.status;
       this.executeActions(res.actions);
+      if (transport === "direct") {
+        this._broadcastDirectNeighborsToDirectPeers();
+        this._retryBlockedPeersWithPeerHop();
+      }
       this.reconcileHostSignalingRole();
 
       if (!viaAutoMesh) {
@@ -18391,6 +18411,7 @@ export class P2PDirectApp {
     const handleClose = () => {
       if (closed) return;
       closed = true;
+      clearOpenDeferTimer();
       clearDisconnectTimer();
       clearPeerSendQueue();
       const current = this.directPeers.get(peerId);
@@ -18495,7 +18516,13 @@ export class P2PDirectApp {
     peerEntry.deliverWireFrame = deliverWireFrame;
 
     dc.onmessage = (ev) => {
-      if (typeof ev.data !== "string" || peerEntry.superseded) return;
+      if (typeof ev.data !== "string" || closed || peerEntry.superseded) return;
+      if (!opened) {
+        // Receiving any frame from the remote peer confirms its DataChannel is open
+        // and its peer_connected handshake has already completed (RFC 8832 §6).
+        handleOpen();
+        if (closed || peerEntry.superseded) return;
+      }
       this._handleIncomingDataPayload(peerEntry, ev.data, "data");
     };
 
@@ -18504,10 +18531,27 @@ export class P2PDirectApp {
     pc.onconnectionstatechange = evaluateConnectionState;
     pc.oniceconnectionstatechange = evaluateConnectionState;
 
+    const scheduleAnswererOpen = () => {
+      if (opened || closed || peerEntry.superseded || openDeferTimer) return;
+      // On Direct WebRTC answerer `ondatachannel`, let SCTP flush DCEP DATA_CHANNEL_ACK
+      // cleanly before sending our initial E2EE frame (Firefox can otherwise deliver user
+      // data ahead of DATA_CHANNEL_ACK while legacy `werift` bots are still `connecting`
+      // before `peer_connected`). As soon as the offerer's first wire frame arrives (~1-20ms),
+      // `dc.onmessage` triggers `handleOpen()` immediately; this timer is only a fallback.
+      openDeferTimer = setTimeout(() => {
+        openDeferTimer = null;
+        handleOpen();
+      }, 250);
+    };
+
     if (dc.readyState === "open") {
-      handleOpen();
+      if (isAnswerer && transport === "direct") {
+        scheduleAnswererOpen();
+      } else {
+        handleOpen();
+      }
     } else {
-      dc.onopen = handleOpen;
+      dc.onopen = isAnswerer && transport === "direct" ? scheduleAnswererOpen : handleOpen;
     }
   }
 
@@ -19157,7 +19201,8 @@ export class P2PDirectApp {
           fromPubKey,
           true,
           viaPeerId,
-          false
+          false,
+          true
         );
       };
 

@@ -2798,4 +2798,156 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
 
     await bot.disconnect();
   });
+
+  it("handles Firefox-to-werift early DataChannel message before onopen (RFC 8832) and defers browser answerer open cleanly", async () => {
+    // 1. Bot side (P2PBot): incoming E2EE wire frame arrives while dc.readyState === 'connecting'
+    //    (before DATA_CHANNEL_ACK / dc.onopen) -> MUST auto-open & register peer_connected with ZERO error!
+    const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "p2p_mesh.wasm");
+    const wasmBytes = fs.readFileSync(wasmPath);
+    const meshKey = crypto.randomBytes(32).toString("base64url");
+    const peerMesh = await SafeRustWasmMesh.loadFromBytes(wasmBytes);
+    const peerInit = peerMesh.call({
+      cmd: "init",
+      peerId: "p-ef89980feafe",
+      authorName: "FirefoxUser",
+      room: "ff-race-room",
+      meshKey,
+      passphraseMode: false,
+      autoMeshEnabled: false,
+      isBot: false,
+      x25519Secret: crypto.randomBytes(32).toString("base64url"),
+      entropy: crypto.randomBytes(32).toString("base64url"),
+    });
+    const bot = new P2PBot({ roomLink: "#room=placeholder", name: "AI", peerId: "p-111111111111", isBot: true });
+    bot.wasm = await SafeRustWasmMesh.loadFromBytes(wasmBytes);
+    bot.status = bot.wasm.call({
+      cmd: "init",
+      peerId: "p-111111111111",
+      authorName: "AI",
+      room: "ff-race-room",
+      meshKey,
+      passphraseMode: false,
+      autoMeshEnabled: false,
+      isBot: true,
+      x25519Secret: crypto.randomBytes(32).toString("base64url"),
+      entropy: crypto.randomBytes(32).toString("base64url"),
+    }).status;
+
+    const peerPub = peerInit.status.e2ee.publicKey;
+    const botPub = bot.status.e2ee.publicKey;
+
+    // Peer connects first and generates an authentic E2EE hello wire frame destined for the bot
+    const peerConn = peerMesh.call({
+      cmd: "peer_connected",
+      peerId: "p-111111111111",
+      authorName: "AI",
+      peerPubKey: botPub,
+      viaAutoMesh: false,
+    });
+    const firstWireFrame = peerConn.actions.find((a) => a.action === "send_wire")?.frame;
+    assert.ok(firstWireFrame, "expected authentic E2EE wire frame from Firefox peer");
+
+    const botSent = [];
+    const weriftLikeDc = {
+      label: "p2p-mesh",
+      transport: "direct",
+      readyState: "connecting",
+      onmessage: null,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      setReadyState(st) {
+        if (st !== this.readyState) {
+          this.readyState = st;
+          if (st === "open" && this.onopen) this.onopen();
+        }
+      },
+      send(data) {
+        botSent.push(data);
+      },
+      close() {
+        this.readyState = "closed";
+      },
+    };
+    const fakePc = {
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      onconnectionstatechange: null,
+      close() {
+        this.connectionState = "closed";
+      },
+    };
+
+    const botErrors = [];
+    bot.on("error", (err) => botErrors.push(err.message));
+    bot._attachDataChannel(fakePc, weriftLikeDc, "p-ef89980feafe", "FirefoxUser", peerPub, false, null);
+    assert.equal(weriftLikeDc.readyState, "connecting");
+    assert.equal(bot.directPeers.has("p-ef89980feafe"), false);
+
+    // Simulate werift dispatching dc.onmessage BEFORE DATA_CHANNEL_ACK / dc.onopen
+    weriftLikeDc.onmessage({ data: firstWireFrame });
+    assert.deepEqual(botErrors, [], "expected zero 'unconnected peer' errors on early dc.onmessage");
+    assert.equal(weriftLikeDc.readyState, "open");
+    assert.equal(bot.directPeers.has("p-ef89980feafe"), true);
+    assert.ok(botSent.length >= 1, "expected bot to immediately send its E2EE hello frame once auto-opened");
+
+    await bot.disconnect();
+
+    // 2. Browser side (app.js): direct answerer (`isAnswerer = true`) does NOT synchronously blast
+    //    E2EE wire frames inside pc.ondatachannel (giving Firefox SCTP time to flush DATA_CHANNEL_ACK
+    //    to legacy v39 werift bots), and wakes immediately on the offerer's first wire frame.
+    globalThis.__P2P_NO_AUTO_BOOT__ = true;
+    const { P2PDirectApp } = await import("../app.js");
+    const app = new P2PDirectApp();
+    const calls = [];
+    const delivered = [];
+    app.wasm = {
+      call(req) {
+        calls.push(req);
+        return { status: { peerId: "p-ef89980feafe", authorName: "FirefoxUser", peers: [] }, actions: [] };
+      },
+    };
+    app.status = { peerId: "p-ef89980feafe", authorName: "FirefoxUser", peers: [] };
+    app.el = { "connect-notice": { classList: { add() {} } } };
+    app.executeActions = () => {};
+    app.reconcileHostSignalingRole = () => {};
+    app.renderAll = () => {};
+    app.showToast = () => {};
+    app._broadcastDirectNeighborsToDirectPeers = () => {};
+    app._retryBlockedPeersWithPeerHop = () => {};
+    app._handleIncomingDataPayload = (_entry, data) => delivered.push(data);
+
+    const ffAnswerDc = {
+      label: "p2p-mesh",
+      transport: "direct",
+      readyState: "open",
+      onmessage: null,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close() {
+        this.readyState = "closed";
+      },
+    };
+    const ffPc = {
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      onconnectionstatechange: null,
+      oniceconnectionstatechange: null,
+      close() {},
+    };
+
+    app.attachDataChannel(ffPc, ffAnswerDc, "p-111111111111", "AI", botPub, false, null, true, true);
+    // Must NOT have called peer_connected synchronously during ondatachannel
+    assert.equal(calls.filter((c) => c.cmd === "peer_connected").length, 0);
+
+    // As soon as the offerer's first wire frame arrives, answerer immediately calls peer_connected & delivers it
+    ffAnswerDc.onmessage({ data: '{"kind":"e2ee","mock":1}' });
+    assert.equal(calls.filter((c) => c.cmd === "peer_connected").length, 1);
+    assert.deepEqual(delivered, ['{"kind":"e2ee","mock":1}']);
+
+    // Cleanup
+    ffAnswerDc.onclose();
+  });
 });

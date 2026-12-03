@@ -2034,8 +2034,10 @@ export class P2PBot extends EventEmitter {
       if (!this._isPeerHopCapable(pid)) continue;
       const entry = this.directPeers.get(pid);
       if (entry && entry.dc?.readyState === "open") {
+        if (entry.lastNeighborsPayload === payload) continue;
         try {
           entry.dc.send(payload);
+          entry.lastNeighborsPayload = payload;
         } catch {
           // ignore
         }
@@ -2200,11 +2202,14 @@ export class P2PBot extends EventEmitter {
       ) {
         this.peerHostCapable.delete(fromDirectId);
       }
-      this._sendHopCtrlToDirectPeer(fromDirectId, {
+      const catchUpMsg = {
         op: "neighbors",
         peers: this._getOpenDirectPeerIds(),
         canHost: this._canSelfHostSignaling(),
-      });
+      };
+      if (this._sendHopCtrlToDirectPeer(fromDirectId, catchUpMsg)) {
+        fromDirectEntry.lastNeighborsPayload = encodeHopCtrl(catchUpMsg);
+      }
     }
 
     if (hop.kind === "hop_ctrl") {
@@ -4114,6 +4119,7 @@ export class P2PBot extends EventEmitter {
       let switchingHopMediator = false;
       if (prev && prev !== peerEntry) {
         if (prev.dc?.readyState === "open" && !canReplaceTransport(prev.transport, transport)) {
+          peerEntry.superseded = true;
           try {
             if (transport === "relay" || transport === "peer-hop") {
               dc.close(true);
@@ -4189,11 +4195,10 @@ export class P2PBot extends EventEmitter {
         this.peerConnectedAt.set(peerId, Date.now());
       }
 
-      if (transport === "direct") {
-        this._broadcastDirectNeighborsToDirectPeers();
-      }
-
       if (upgradingFromLower || switchingHopMediator) {
+        if (transport === "direct") {
+          this._broadcastDirectNeighborsToDirectPeers();
+        }
         this._reconcileHostSignalingRole();
         return;
       }
@@ -4208,6 +4213,9 @@ export class P2PBot extends EventEmitter {
       });
       this.status = res.status;
       this._executeActions(res.actions);
+      if (transport === "direct") {
+        this._broadcastDirectNeighborsToDirectPeers();
+      }
       this._reconcilePeers();
       this._reconcileHostSignalingRole();
     };
@@ -4325,6 +4333,22 @@ export class P2PBot extends EventEmitter {
 
     dc.onmessage = (ev) => {
       if (!this.wasm || closed || peerEntry.superseded) return;
+      if (!opened) {
+        // RFC 8832 §6: receiving user data on a `connecting` DataChannel (e.g. Firefox -> werift
+        // when DATA_CHANNEL_ACK arrives after the first user chunk) implies the channel is open.
+        // Mark it open and register `peer_connected` in WASM before delivering the wire frame.
+        if (dc.readyState === "connecting" && typeof dc.setReadyState === "function") {
+          try {
+            dc.setReadyState("open");
+          } catch {
+            // ignore
+          }
+        }
+        if (!opened) {
+          handleOpen();
+        }
+        if (closed || peerEntry.superseded) return;
+      }
       peerEntry.lastActivityMs = Date.now();
       const raw = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8");
       handleIncomingRaw(raw, dcChunkAssemblies);
