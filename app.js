@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v45";
+export const APP_VERSION = "v46";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -3543,7 +3543,6 @@ export class P2PDirectApp {
       inVoice: false,
       muted: false,
       deafened: false,
-      mutedBeforeDeafen: false,
       listenOnly: false,
       opusSupported: false,
       opusUseRichConfig: false,
@@ -17249,14 +17248,6 @@ export class P2PDirectApp {
       return;
     }
     this.voice.muted = !this.voice.muted;
-    if (!this.voice.muted && this.voice.deafened) {
-      // Unmuting your mic while deafened brings you back into the call automatically
-      this.voice.deafened = false;
-      this.voice.mutedBeforeDeafen = false;
-      if (this.voice.masterGain) {
-        this.voice.masterGain.gain.value = this.audioSettings.outputGain / 100;
-      }
-    }
     if (this.voice.micStream) {
       for (const track of this.voice.micStream.getAudioTracks()) {
         track.enabled = !this.voice.muted;
@@ -17288,20 +17279,7 @@ export class P2PDirectApp {
     if (this.voice.masterGain) {
       this.voice.masterGain.gain.value = nextDeafened ? 0 : this.audioSettings.outputGain / 100;
     }
-    let muteChanged = false;
     if (nextDeafened) {
-      this.voice.mutedBeforeDeafen = Boolean(this.voice.muted);
-      if (!this.voice.listenOnly && !this.voice.muted) {
-        this.voice.muted = true;
-        muteChanged = true;
-        if (this.voice.micStream) {
-          for (const track of this.voice.micStream.getAudioTracks()) {
-            track.enabled = false;
-          }
-        }
-        this.voice.localRms = 0;
-        this.voice.localSmoothLevel = 0;
-      }
       for (const mixer of this.voice.peerMixers.values()) {
         if (mixer.playbackNode) {
           try {
@@ -17311,26 +17289,6 @@ export class P2PDirectApp {
           }
         }
       }
-    } else {
-      if (!this.voice.listenOnly && !this.voice.mutedBeforeDeafen && this.voice.muted) {
-        this.voice.muted = false;
-        muteChanged = true;
-        if (this.voice.micStream) {
-          for (const track of this.voice.micStream.getAudioTracks()) {
-            track.enabled = true;
-          }
-        }
-      }
-      this.voice.mutedBeforeDeafen = false;
-    }
-    if (muteChanged && this.wasm) {
-      const res = this.wasm.call({
-        cmd: "set_voice_state",
-        inVoice: true,
-        muted: this.voice.muted,
-      });
-      this.status = res.status;
-      this.executeActions(res.actions);
     }
     this.renderVoicePanel(true);
     this.renderHeader();
@@ -17432,7 +17390,6 @@ export class P2PDirectApp {
     this.voice.inVoice = false;
     this.voice.muted = false;
     this.voice.deafened = false;
-    this.voice.mutedBeforeDeafen = false;
     this.voice.listenOnly = false;
     this.voice.localRms = 0;
     this.voice.rawMicRms = 0;
@@ -17543,12 +17500,16 @@ export class P2PDirectApp {
         : this.voice.localSmoothLevel * 0.72 + localTarget * 0.28;
     if (this.voice.localSmoothLevel < 0.015) this.voice.localSmoothLevel = 0;
 
-    const selfDefault = this.voice.deafened
-      ? "Deafened"
-      : this.voice.listenOnly
-        ? "Listen-Only"
-        : this.voice.muted
-          ? "Muted"
+    const selfDefault = this.voice.listenOnly
+      ? this.voice.deafened
+        ? "Deafened"
+        : "Listen-Only"
+      : this.voice.muted
+        ? this.voice.deafened
+          ? "Muted · Deaf"
+          : "Muted"
+        : this.voice.deafened
+          ? "Deafened"
           : "Live";
     this._applySpeakerVisualizer("self", this.voice.localSmoothLevel, selfDefault, phase);
 
@@ -20030,13 +19991,16 @@ export class P2PDirectApp {
         const selfStyle = selfColorSpec.styleAttr ? ` style="${selfColorSpec.styleAttr}"` : "";
         const selfInitials = escapeHtml(avatarInitials(this.status.authorName));
         const selfMuted = this.voice.muted || this.voice.listenOnly;
-        const selfCardMuted = selfMuted || this.voice.deafened;
-        const selfStateText = this.voice.deafened
-          ? "Deafened"
-          : this.voice.listenOnly
-            ? "Listen-Only"
-            : this.voice.muted
-              ? "Muted"
+        const selfStateText = this.voice.listenOnly
+          ? this.voice.deafened
+            ? "Deafened"
+            : "Listen-Only"
+          : this.voice.muted
+            ? this.voice.deafened
+              ? "Muted · Deaf"
+              : "Muted"
+            : this.voice.deafened
+              ? "Deafened"
               : "Live";
         const muteLabel = this.voice.listenOnly
           ? "Listen-only mode"
@@ -20046,7 +20010,7 @@ export class P2PDirectApp {
         const deafenLabel = this.voice.deafened ? "Undeafen audio" : "Deafen audio";
 
         items.push(`
-          <li class="voice-card is-self ${selfTheme}${selfCardMuted ? " is-color-muted" : ""}${this.voice.deafened ? " is-deafened" : ""}${enteringClass}" data-voice-row="self"${selfStyle}>
+          <li class="voice-card is-self ${selfTheme}${selfMuted ? " is-color-muted" : ""}${this.voice.deafened ? " is-deafened" : ""}${enteringClass}" data-voice-row="self"${selfStyle}>
             <div class="voice-tile-top">
               <span class="tile-mono">${selfInitials}</span>
               <span class="tile-status-tag">${selfMuted ? MIC_OFF_TINY_SVG : SPEAK_STAR_SVG}<span data-voice-state="self">${selfStateText}</span></span>

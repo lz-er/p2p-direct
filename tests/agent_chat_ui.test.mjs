@@ -683,7 +683,7 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
     assert.match(feedEl.innerHTML, /No AI messages yet\. Type \/ai to ask\./);
   });
 
-  it("preserves remote peers' Muted visibility while deafened, links deafen/mute cleanly, and keeps .tile-mute-btn fixed-width", () => {
+  it("keeps deafen and mic mute independent (talk while deafened), preserves remote peers' Muted visibility while deafened, and keeps .tile-mute-btn fixed-width", () => {
     const app = new P2PDirectApp();
     app.voice.inVoice = true;
     app.voice.muted = false;
@@ -723,17 +723,18 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
     };
     app.voice.peerMixers.set("peer-localmute", { muted: true, volume: 1.0, rms: 0, lastAudioAt: 0 });
 
-    // Deafening auto-mutes mic and remembers previous unmuted state
+    // Deafening leaves mic LIVE so user can keep talking while deafened
     app.toggleVoiceDeafen();
     assert.equal(app.voice.deafened, true);
-    assert.equal(app.voice.muted, true);
-    assert.equal(app.voice.mutedBeforeDeafen, false);
+    assert.equal(app.voice.muted, false);
 
-    // Render voice panel while deafened -> remote muted peer MUST still clearly show Muted + mic-off icon,
+    // Render voice panel while deafened -> own tile stays vibrant (mic live) with "Deafened",
+    // remote muted peer MUST still clearly show Muted + mic-off icon,
     // and live peer MUST stay Live without being dimmed or overwritten with "Deafened"
     app.renderVoicePanel(true);
     const html = listEl.innerHTML;
     assert.match(html, /data-voice-row="self"[^>]*>[\s\S]*?<span data-voice-state="self">Deafened<\/span>/);
+    assert.doesNotMatch(html, /class="voice-card is-self[^"]*is-color-muted[^"]*" data-voice-row="self"/);
     assert.match(html, /class="voice-card[^"]*is-color-muted is-remote-muted" data-voice-row="peer-muted"/);
     assert.match(html, /data-voice-row="peer-muted"[\s\S]*?tile-muted-mic-svg[\s\S]*?<span data-voice-state="peer-muted">Muted<\/span>/);
     assert.match(html, /data-voice-row="peer-localmute"[\s\S]*?<span data-voice-state="peer-localmute">Local Mute<\/span>/);
@@ -741,20 +742,21 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
     assert.doesNotMatch(html, /class="voice-card[^"]*is-color-muted[^"]*" data-voice-row="peer-live"/);
     assert.match(html, /data-voice-row="peer-live"[\s\S]*?<span data-voice-state="peer-live">Live<\/span>/);
 
-    // Unmuting mic while deafened automatically undeafens
+    // Muting & unmuting mic while deafened stays independent of deafen state
+    app.toggleVoiceMute();
+    assert.equal(app.voice.muted, true);
+    assert.equal(app.voice.deafened, true);
+    app.renderVoicePanel(true);
+    assert.match(listEl.innerHTML, /class="voice-card is-self[^"]*is-color-muted[^"]*" data-voice-row="self"/);
+    assert.match(listEl.innerHTML, /<span data-voice-state="self">Muted · Deaf<\/span>/);
+
     app.toggleVoiceMute();
     assert.equal(app.voice.muted, false);
-    assert.equal(app.voice.deafened, false);
-
-    // Deafening when already muted preserves muted=true on undeafen
-    app.toggleVoiceMute();
-    assert.equal(app.voice.muted, true);
-    app.toggleVoiceDeafen();
     assert.equal(app.voice.deafened, true);
-    assert.equal(app.voice.mutedBeforeDeafen, true);
+
     app.toggleVoiceDeafen();
     assert.equal(app.voice.deafened, false);
-    assert.equal(app.voice.muted, true);
+    assert.equal(app.voice.muted, false);
 
     // CSS invariant: .tile-mute-btn has fixed width & flex: 0 0 so Mute <-> Unmute never shifts slider
     const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
