@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v48";
+export const APP_VERSION = "v49";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -22526,8 +22526,11 @@ export class P2PDirectApp {
             ? `<span class="chat-voice-badge">${renderIconSvg("volume", { size: 11, className: "metro-icon" })}<span>VOICE</span></span>`
             : "";
         const promptText = findPromptForAssistantReply(this.logMessages, msgId, r);
+        const promptLabel = r.voiceInput === true ? "SAID" : "REQUEST";
+        const promptLabelClass =
+          r.voiceInput === true ? "chat-reply-prompt-label is-voice" : "chat-reply-prompt-label";
         const promptHtml = promptText
-          ? `<div class="chat-reply-prompt"><span class="chat-reply-prompt-label">REQUEST</span><span class="chat-reply-prompt-text">${escapeHtml(promptText)}</span></div>`
+          ? `<div class="chat-reply-prompt"><span class="${promptLabelClass}">${promptLabel}</span><span class="chat-reply-prompt-text">${escapeHtml(promptText)}</span></div>`
           : "";
         parts.push(
           `<div class="chat-reply-banner is-assistant-meta${promptHtml ? " has-prompt" : ""}"><div class="chat-reply-meta-row"><span>↳ <strong>${targetName}</strong>${detailHtml}</span>${voiceBadgeHtml}</div>${promptHtml}</div>`
@@ -22542,7 +22545,11 @@ export class P2PDirectApp {
     }
 
     const text = typeof payload.text === "string" ? payload.text : "";
-    if (text) {
+    if (payload.thinking === true && payload.assistant) {
+      parts.push(
+        `<div class="log-text-body is-assistant-thinking"><span class="ai-thinking-dot" aria-hidden="true"></span><span>${escapeHtml(text || "Thinking…")}</span></div>`
+      );
+    } else if (text) {
       const cmdParsed = parseChatCommandPrefix(text);
       let bodyHtml = "";
       let links = [];
@@ -24150,31 +24157,38 @@ export class P2PDirectApp {
     const typeTag =
       isChat || isBotMsg ? "" : `<span class="log-type-tag">${escapeHtml(m.type)}</span>`;
 
+    const isAssistantReply = Boolean(
+      isChat && (m.payload?.assistant || (m.payload?.replyTo && m.payload.replyTo.pipeline))
+    );
+
     let updatedTag = "";
     if (m.updatedLamport) {
       const editorId = m.editedBy || m.author;
-      const rawEditorName = m.editedByName || m.authorName || "Peer";
-      const editorName =
-        this.isPeerBot(editorId) || (editorId === m.author && showBotTag)
-          ? normalizeAiLabelText(rawEditorName, "AI")
-          : rawEditorName;
-      const editorSpec = this.getPeerColorSpec(editorId);
-      const editorStyle = editorSpec.styleAttr ? ` style="${editorSpec.styleAttr}"` : "";
-      const editCount = Number(m.editCount) || (Array.isArray(m.edits) ? m.edits.length : 1);
-      const countLabel = editCount > 1 ? ` · ${editCount} edits` : "";
-      updatedTag = `
-        <button
-          type="button"
-          class="bot-updated-tag msg-edited-pill${isHistOpen ? " is-open" : ""}"
-          data-toggle-edit-history="${escapeHtml(m.id)}"
-          aria-expanded="${isHistOpen ? "true" : "false"}"
-          title="Edited by ${escapeHtml(editorName)} — click to view edit history"
-        >
-          <span class="msg-editor-swatch ${editorSpec.className}" data-peer-color-id="${escapeHtml(editorId)}"${editorStyle} aria-hidden="true"></span>
-          <span>edited by ${escapeHtml(editorName)}${escapeHtml(countLabel)}</span>
-          <span class="msg-edited-chevron" aria-hidden="true">${isHistOpen ? "▴" : "▾"}</span>
-        </button>
-      `;
+      const suppressBotSelfEditTag = isAssistantReply && editorId === m.author;
+      if (!suppressBotSelfEditTag) {
+        const rawEditorName = m.editedByName || m.authorName || "Peer";
+        const editorName =
+          this.isPeerBot(editorId) || (editorId === m.author && showBotTag)
+            ? normalizeAiLabelText(rawEditorName, "AI")
+            : rawEditorName;
+        const editorSpec = this.getPeerColorSpec(editorId);
+        const editorStyle = editorSpec.styleAttr ? ` style="${editorSpec.styleAttr}"` : "";
+        const editCount = Number(m.editCount) || (Array.isArray(m.edits) ? m.edits.length : 1);
+        const countLabel = editCount > 1 ? ` · ${editCount} edits` : "";
+        updatedTag = `
+          <button
+            type="button"
+            class="bot-updated-tag msg-edited-pill${isHistOpen ? " is-open" : ""}"
+            data-toggle-edit-history="${escapeHtml(m.id)}"
+            aria-expanded="${isHistOpen ? "true" : "false"}"
+            title="Edited by ${escapeHtml(editorName)} — click to view edit history"
+          >
+            <span class="msg-editor-swatch ${editorSpec.className}" data-peer-color-id="${escapeHtml(editorId)}"${editorStyle} aria-hidden="true"></span>
+            <span>edited by ${escapeHtml(editorName)}${escapeHtml(countLabel)}</span>
+            <span class="msg-edited-chevron" aria-hidden="true">${isHistOpen ? "▴" : "▾"}</span>
+          </button>
+        `;
+      }
     }
 
     const historyHtml = isHistOpen ? this._renderEditHistoryHtml(m) : "";
@@ -24182,9 +24196,6 @@ export class P2PDirectApp {
     const pinnedTagHtml = isPinned ? '<span class="msg-pinned-tag">PINNED</span>' : "";
     const effectiveRev = `${messageEditRev(m)}:${isEditing ? "edit" : "view"}:${isHistOpen ? "h1" : "h0"}:${isPinned ? "p1" : "p0"}`;
 
-    const isAssistantReply = Boolean(
-      isChat && (m.payload?.assistant || (m.payload?.replyTo && m.payload.replyTo.pipeline))
-    );
     const displayAuthorName =
       showBotTag || isAssistantReply
         ? normalizeAiLabelText(m.authorName, "AI")

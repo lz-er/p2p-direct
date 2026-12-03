@@ -7199,6 +7199,50 @@ html[data-watch-stage="true"] .voice-bot-btn {
   line-height: 1.2;
 }
 
+.chat-reply-prompt-label.is-voice {
+  border-color: var(--cobalt);
+  background: var(--accent-action-bg);
+  color: var(--cobalt);
+}
+
+[data-theme="dark"] .chat-reply-prompt-label.is-voice {
+  border-color: var(--cyan);
+  background: rgba(66, 200, 245, 0.12);
+  color: var(--cyan);
+}
+
+.log-text-body.is-assistant-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.03em;
+}
+
+.ai-thinking-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  background: var(--cobalt);
+  animation: ai-thinking-pulse 1.1s steps(2, end) infinite;
+}
+
+[data-theme="dark"] .ai-thinking-dot {
+  background: var(--cyan);
+}
+
+@keyframes ai-thinking-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
 .chat-reply-prompt-text {
   min-width: 0;
   word-break: break-word;

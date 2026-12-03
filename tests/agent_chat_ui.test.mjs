@@ -469,6 +469,29 @@ describe("v44 AI Card, Repeated Request, Filter Badges, Pinning, Auto /ai Mode &
       "m-a-2"
     );
     assert.match(renderedExplicit.html, /class="chat-reply-prompt-text">set a 5 minute timer<\/span>/);
+
+    // Voice transcript pending message renders SAID label + inline Thinking indicator
+    const renderedVoiceThinking = app.renderChatPayload(
+      {
+        text: "Thinking…",
+        assistant: true,
+        thinking: true,
+        replyTo: {
+          toName: "leo",
+          botName: "AI",
+          label: "AI",
+          pipeline: "",
+          spoken: true,
+          voiceInput: true,
+          prompt: "Wie wird das Wetter morgen?",
+        },
+      },
+      "m-a-3"
+    );
+    assert.match(renderedVoiceThinking.html, /class="chat-reply-prompt-label is-voice">SAID<\/span>/);
+    assert.match(renderedVoiceThinking.html, /class="chat-reply-prompt-text">Wie wird das Wetter morgen\?<\/span>/);
+    assert.match(renderedVoiceThinking.html, /class="log-text-body is-assistant-thinking"/);
+    assert.match(renderedVoiceThinking.html, /ai-thinking-dot/);
   });
 
   it("auto-activates /ai mode when typing '/ai ' or picking '/ai <message>' from slash menu", () => {

@@ -174,7 +174,8 @@ export class WyomingSatelliteServer extends EventEmitter {
     this.activeSocket = null;
     this.satelliteRunning = false;
     this.streamingToHa = false;
-    this.pipelineMode = "idle"; // idle | wake | asr | processing | speaking
+    this.pipelineMode = "idle";
+    this._synthStreamText = ""; // idle | wake | asr | processing | speaking
     this.receivingTts = false;
     this.ttsFormat = { rate: this.ttsSampleRate, width: 2, channels: 1 };
     this._rearmTimer = null;
@@ -183,6 +184,7 @@ export class WyomingSatelliteServer extends EventEmitter {
     this._pendingPipelineStart = null;
     this._processingTimer = null;
     this._audioTimestamp = 0;
+    this._synthStreamText = "";
   }
 
   getInfoPayload() {
@@ -251,6 +253,7 @@ export class WyomingSatelliteServer extends EventEmitter {
     this.satelliteRunning = false;
     this.streamingToHa = false;
     this.pipelineMode = "idle";
+    this._synthStreamText = "";
     if (this.server) {
       const srv = this.server;
       this.server = null;
@@ -538,6 +541,7 @@ export class WyomingSatelliteServer extends EventEmitter {
         this.activeSocket = null;
         this.satelliteRunning = false;
         this.streamingToHa = false;
+        this._synthStreamText = "";
         this._clearAllTimers();
         this._setPipelineMode("idle");
         this.emit("haDisconnected");
@@ -566,6 +570,7 @@ export class WyomingSatelliteServer extends EventEmitter {
       case "run-satellite": {
         this._clearAllTimers();
         this.streamingToHa = false;
+        this._synthStreamText = "";
         if (this.activeSocket && this.activeSocket !== socket) {
           try {
             this.activeSocket.destroy();
@@ -629,6 +634,7 @@ export class WyomingSatelliteServer extends EventEmitter {
 
       case "detection": {
         this._clearProcessingTimer();
+        this._synthStreamText = "";
         this._setPipelineMode("asr");
         this.emit("wakeDetected", {
           name: data?.name || "wake_word",
@@ -660,6 +666,7 @@ export class WyomingSatelliteServer extends EventEmitter {
 
       case "transcript": {
         this.stopAudioStream();
+        this._synthStreamText = "";
         this._setPipelineMode("processing");
         this._scheduleProcessingTimeout();
         this.emit("transcript", { text: String(data?.text || "").trim() });
@@ -681,7 +688,37 @@ export class WyomingSatelliteServer extends EventEmitter {
 
       case "synthesize": {
         this._clearProcessingTimer();
-        this.emit("synthesize", data || {});
+        this._synthStreamText = "";
+        this.emit("synthesize", {
+          ...(data || {}),
+          text: String(data?.text || "").trim(),
+        });
+        break;
+      }
+
+      case "synthesize-start": {
+        this._clearProcessingTimer();
+        this._synthStreamText = "";
+        this.emit("synthesizeStart", data || {});
+        break;
+      }
+
+      case "synthesize-chunk": {
+        const chunkText = String(data?.text || "");
+        if (chunkText) {
+          this._synthStreamText += chunkText;
+          this.emit("synthesizeChunk", { text: chunkText });
+        }
+        break;
+      }
+
+      case "synthesize-stop": {
+        const fullText = this._synthStreamText.trim();
+        this._synthStreamText = "";
+        if (fullText) {
+          this.emit("synthesize", { text: fullText, streamed: true });
+        }
+        this.emit("synthesizeStop", { text: fullText });
         break;
       }
 
@@ -714,6 +751,11 @@ export class WyomingSatelliteServer extends EventEmitter {
 
       case "audio-stop": {
         this.receivingTts = false;
+        if (this._synthStreamText.trim()) {
+          const fullText = this._synthStreamText.trim();
+          this._synthStreamText = "";
+          this.emit("synthesize", { text: fullText, streamed: true });
+        }
         this.emit("ttsStop");
         break;
       }

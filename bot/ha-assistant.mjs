@@ -1396,6 +1396,9 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this.lastTranscript = "";
     this.lastReply = "";
     this.lastSpeaker = "";
+    this._currentVoiceTranscript = "";
+    this._pendingVoiceMsgId = null;
+    this._voiceTurnReplyPosted = false;
     this.conversationId = null;
     this._awaitingAudioDoneForWyoming = false;
     this._textThinkingCount = 0;
@@ -1582,6 +1585,9 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
 
   async disconnectRoom() {
     this._awaitingAudioDoneForWyoming = false;
+    this._currentVoiceTranscript = "";
+    this._pendingVoiceMsgId = null;
+    this._voiceTurnReplyPosted = false;
     this.controlMsgId = null;
     if (this.mixer) {
       this.mixer.destroy();
@@ -1849,6 +1855,12 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       else this.mixer.unlockSpeaker();
     }
     if (speakerName) this.lastSpeaker = speakerName;
+    if (this._pendingVoiceMsgId) {
+      this._finalizePendingVoiceMsg("Interrupted.");
+    }
+    this._currentVoiceTranscript = "";
+    this._pendingVoiceMsgId = null;
+    this._voiceTurnReplyPosted = false;
     if (this.mixer) {
       this.mixer.botSpokeUntilMs = 0;
     }
@@ -2033,6 +2045,96 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     return { ...res, spoken, postedToChat };
   }
 
+  _buildVoiceReplyMeta({ speaker = "", prompt = "", spoken = !this.muted, voiceInput = false } = {}) {
+    const cleanLabel =
+      this.pipelineName && !/^(home assistant|assist)$/i.test(this.pipelineName.trim())
+        ? this.pipelineName
+        : "AI";
+    const meta = {
+      toName: speaker || this.lastSpeaker || "Voice",
+      botName: this.options.name,
+      label: cleanLabel,
+      pipeline: this.pipelineName || "",
+      spoken: Boolean(spoken),
+      prompt: String(prompt || "").trim(),
+    };
+    if (voiceInput) {
+      meta.voiceInput = true;
+    }
+    return meta;
+  }
+
+  _finalizePendingVoiceMsg(fallbackText = "", { spoken = false } = {}) {
+    const pendingId = this._pendingVoiceMsgId;
+    const turnPrompt = this._currentVoiceTranscript || "";
+    this._pendingVoiceMsgId = null;
+    this._currentVoiceTranscript = "";
+    if (!pendingId || !this.bot || this.roomState !== "connected") return false;
+    if (typeof this.bot.editMessage !== "function") return false;
+    const replyMeta = this._buildVoiceReplyMeta({
+      speaker: this.lastSpeaker || "Voice",
+      prompt: turnPrompt,
+      spoken,
+      voiceInput: Boolean(turnPrompt),
+    });
+    try {
+      this.bot.editMessage(pendingId, {
+        text: String(fallbackText || "").trim() || "Done.",
+        replyTo: replyMeta,
+        assistant: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _postVoiceReply(rawText, { spoken = !this.muted } = {}) {
+    const cleanText = String(rawText || "").trim();
+    if (!cleanText) return false;
+    if (this._voiceTurnReplyPosted) return false;
+    this._voiceTurnReplyPosted = true;
+
+    const turnPrompt = this._currentVoiceTranscript || "";
+    const pendingId = this._pendingVoiceMsgId;
+    this._currentVoiceTranscript = "";
+    this._pendingVoiceMsgId = null;
+
+    this.lastReply = cleanText;
+    this._pushLog("assistant", this.options.name || "AI", cleanText);
+
+    if (this.bot && this.roomState === "connected") {
+      const replyMeta = this._buildVoiceReplyMeta({
+        speaker: this.lastSpeaker || "Voice",
+        prompt: turnPrompt,
+        spoken,
+        voiceInput: Boolean(turnPrompt),
+      });
+      const chunks = splitChatChunks(cleanText, 12000);
+      for (let i = 0; i < chunks.length; i++) {
+        if (i === 0 && pendingId && typeof this.bot.editMessage === "function") {
+          try {
+            this.bot.editMessage(pendingId, {
+              text: chunks[0],
+              replyTo: replyMeta,
+              assistant: true,
+            });
+            continue;
+          } catch {
+            // Fall through to posting a fresh chat message if editMessage fails
+          }
+        }
+        const payload =
+          i === 0
+            ? { text: chunks[i], replyTo: replyMeta, assistant: true }
+            : { text: chunks[i], assistant: true };
+        this.bot.sendRaw("chat", payload);
+      }
+    }
+    this.syncChatCard(true);
+    return true;
+  }
+
   _wireWyomingEvents() {
     this.wyoming.on("error", (err) => {
       const code = err?.code || "";
@@ -2053,10 +2155,20 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       this._pushLog("system", "Wyoming", "Home Assistant disconnected");
       this.syncChatCard(false);
     });
-    this.wyoming.on("stateChange", () => {
+    this.wyoming.on("stateChange", ({ mode } = {}) => {
+      if (mode === "idle" && this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg("Done.");
+        this._voiceTurnReplyPosted = false;
+      }
       this.syncChatCard(false);
     });
     this.wyoming.on("wakeDetected", ({ name }) => {
+      if (this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg("Interrupted.");
+      }
+      this._currentVoiceTranscript = "";
+      this._pendingVoiceMsgId = null;
+      this._voiceTurnReplyPosted = false;
       if (this.mixer) {
         this.mixer.botSpokeUntilMs = 0;
         this.mixer.lockToLastActiveSpeaker(2500);
@@ -2069,6 +2181,12 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       this.syncChatCard(true);
     });
     this.wyoming.on("continueConversation", () => {
+      if (this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg("Done.");
+      }
+      this._currentVoiceTranscript = "";
+      this._pendingVoiceMsgId = null;
+      this._voiceTurnReplyPosted = false;
       if (this.mixer) {
         this.mixer.botSpokeUntilMs = 0;
       }
@@ -2078,42 +2196,51 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       this.syncChatCard(false);
     });
     this.wyoming.on("transcript", ({ text }) => {
-      if (this.mixer) this.mixer.unlockSpeaker();
-      this.lastTranscript = text;
-      if (text) {
-        this._pushLog("user", this.lastSpeaker || "Voice", text);
+      if (this.mixer) {
+        if (this.mixer.lastActivePeerName) {
+          this.lastSpeaker = this.mixer.lastActivePeerName;
+        }
+        this.mixer.unlockSpeaker();
+      }
+      const cleanTranscript = String(text || "").trim();
+      this.lastTranscript = cleanTranscript;
+      this._currentVoiceTranscript = cleanTranscript;
+      this._voiceTurnReplyPosted = false;
+      this._pendingVoiceMsgId = null;
+      if (cleanTranscript) {
+        this._pushLog("user", this.lastSpeaker || "Voice", cleanTranscript);
+        if (this.bot && this.roomState === "connected" && typeof this.bot.editMessage === "function") {
+          const replyMeta = this._buildVoiceReplyMeta({
+            speaker: this.lastSpeaker || "Voice",
+            prompt: cleanTranscript,
+            spoken: !this.muted,
+            voiceInput: true,
+          });
+          const sent = this.bot.sendRaw("chat", {
+            text: "Thinking…",
+            replyTo: replyMeta,
+            assistant: true,
+            thinking: true,
+          });
+          this._pendingVoiceMsgId = sent?.id || null;
+        }
       }
       this.syncChatCard(true);
     });
     this.wyoming.on("handled", ({ text }) => {
-      const cleanText = String(text || "").trim();
-      if (cleanText) {
-        this.lastReply = cleanText;
-        this._pushLog("assistant", this.options.name || "AI", cleanText);
-        if (this.bot && this.roomState === "connected") {
-          const cleanLabel =
-            this.pipelineName && !/^(home assistant|assist)$/i.test(this.pipelineName.trim())
-              ? this.pipelineName
-              : "AI";
-          const replyMeta = {
-            toName: this.lastSpeaker || "Voice",
-            botName: this.options.name,
-            label: cleanLabel,
-            pipeline: this.pipelineName || "",
-            spoken: !this.muted,
-            prompt: this.lastTranscript || "",
-          };
-          const chunks = splitChatChunks(cleanText, 12000);
-          for (let i = 0; i < chunks.length; i++) {
-            const payload =
-              i === 0
-                ? { text: chunks[i], replyTo: replyMeta, assistant: true }
-                : { text: chunks[i], assistant: true };
-            this.bot.sendRaw("chat", payload);
-          }
-        }
+      if (!this._postVoiceReply(text)) {
+        this.syncChatCard(true);
       }
-      this.syncChatCard(true);
+    });
+    this.wyoming.on("synthesize", (data) => {
+      this._postVoiceReply(data?.text);
+    });
+    this.wyoming.on("notHandled", ({ text } = {}) => {
+      if (this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg(String(text || "").trim() || "Could not handle that request.");
+      }
+      this._voiceTurnReplyPosted = false;
+      this.syncChatCard(false);
     });
     this.wyoming.on("ttsStart", () => {
       if (this.mixer) this.mixer.unlockSpeaker();
@@ -2128,6 +2255,11 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       }
     });
     this.wyoming.on("ttsStop", () => {
+      if (this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg("Spoken response.", { spoken: !this.muted });
+      }
+      this._voiceTurnReplyPosted = false;
+      this._currentVoiceTranscript = "";
       if (this.bot && this.bot.isPlayingAudio()) {
         this.bot.markAudioStreamEnd();
       } else if (this._awaitingAudioDoneForWyoming) {
@@ -2180,6 +2312,13 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     });
     this.wyoming.on("pipelineError", ({ code, text }) => {
       if (this.mixer) this.mixer.unlockSpeaker();
+      if (this._pendingVoiceMsgId) {
+        this._finalizePendingVoiceMsg(
+          text ? `Error: ${text}` : `Error (${code || "pipeline_error"})`
+        );
+      }
+      this._voiceTurnReplyPosted = false;
+      this._currentVoiceTranscript = "";
       if (code !== "stt-no-text-recognized") {
         this._pushLog("error", "Assist", `${code}: ${text || "Pipeline error"}`);
         if (this.bot && !this.muted) {

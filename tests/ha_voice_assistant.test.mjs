@@ -2980,4 +2980,117 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
     // Cleanup
     ffAnswerDc.onclose();
   });
+
+  it("posts spoken transcript immediately to chat, updates in-place on Wyoming synthesize/handled (deduplicated & streaming), handles announcements without stale prompt, and finalizes on error", async () => {
+    const assistant = new HomeAssistantVoiceAssistant({
+      name: "AI Bot",
+      wyomingHost: "127.0.0.1",
+      wyomingPort: 0,
+      uiHost: "127.0.0.1",
+      uiPort: 0,
+    });
+    assistant.pipelineName = "P2P Chat Only (No Controls)";
+
+    const sent = [];
+    const edits = [];
+    assistant.bot = {
+      peerId: "bot-self",
+      inVoice: true,
+      getPeers: () => [],
+      stopAudio: () => {},
+      setVoiceMuted: () => {},
+      pushPcmBytes: () => {},
+      markAudioStreamEnd: () => {},
+      isPlayingAudio: () => false,
+      playChime: () => {},
+      sendRaw: (type, payload) => {
+        const id = `msg-${sent.length + 1}`;
+        sent.push({ id, type, payload });
+        return { id };
+      },
+      editMessage: (targetId, payload) => {
+        edits.push({ targetId, payload });
+        return { id: `edit-${edits.length}`, targetId };
+      },
+      sendBotMessage: () => ({ id: "card-1" }),
+      updateBotMessage: () => {},
+    };
+    assistant.roomState = "connected";
+    assistant.controlMsgId = "card-1";
+
+    // 1. Standard Home Assistant Wyoming flow: wakeDetected -> transcript -> synthesize (NO handled event!)
+    assistant.lastSpeaker = "leo";
+    assistant.wyoming.emit("wakeDetected", { name: "alexa" });
+    assistant.wyoming.emit("transcript", { text: "Wie wird das Wetter morgen?" });
+
+    // Immediately posts pending voice message repeating what user said
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, "chat");
+    assert.equal(sent[0].payload.assistant, true);
+    assert.equal(sent[0].payload.thinking, true);
+    assert.equal(sent[0].payload.text, "Thinking…");
+    assert.equal(sent[0].payload.replyTo.prompt, "Wie wird das Wetter morgen?");
+    assert.equal(sent[0].payload.replyTo.voiceInput, true);
+    assert.equal(sent[0].payload.replyTo.toName, "leo");
+    assert.equal(sent[0].payload.replyTo.spoken, true);
+
+    // HA Core sends Synthesize(text=...) on TTS_START -> edits pending message in-place
+    assistant.wyoming.emit("synthesize", { text: "Morgen wird es sonnig mit 22 Grad." });
+    assert.equal(sent.length, 1, "must edit pending voice message instead of posting a duplicate");
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].targetId, "msg-1");
+    assert.equal(edits[0].payload.text, "Morgen wird es sonnig mit 22 Grad.");
+    assert.equal(edits[0].payload.thinking, undefined);
+    assert.equal(edits[0].payload.assistant, true);
+    assert.equal(edits[0].payload.replyTo.prompt, "Wie wird das Wetter morgen?");
+    assert.equal(edits[0].payload.replyTo.voiceInput, true);
+    assert.equal(assistant.lastReply, "Morgen wird es sonnig mit 22 Grad.");
+    assert.ok(
+      assistant.recentLog.some(
+        (e) => e.kind === "assistant" && e.text === "Morgen wird es sonnig mit 22 Grad."
+      ),
+      "expected synthesize reply to be recorded in recentLog"
+    );
+
+    // Duplicate handled event in same turn must NOT post or edit a second time
+    assistant.wyoming.emit("handled", { text: "Morgen wird es sonnig mit 22 Grad." });
+    assert.equal(sent.length, 1);
+    assert.equal(edits.length, 1);
+
+    // TTS finishes -> resets turn state
+    assistant.wyoming.emit("ttsStop");
+
+    // 2. Standalone announcement (synthesize with no preceding transcript) must NOT attach stale prompt
+    assistant.wyoming.emit("synthesize", { text: "Timer finished: Pasta" });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].payload.text, "Timer finished: Pasta");
+    assert.equal(sent[1].payload.replyTo.prompt, "");
+    assert.equal(sent[1].payload.replyTo.voiceInput, undefined);
+    assistant.wyoming.emit("ttsStop");
+
+    // 3. Wyoming streaming TTS (synthesize-start + synthesize-chunk + synthesize-stop)
+    const sat = new WyomingSatelliteServer({ host: "127.0.0.1", port: 0, wakeWordEnabled: false });
+    const synthEvents = [];
+    sat.on("synthesize", (ev) => synthEvents.push(ev));
+    sat._handleIncomingEvent(null, { type: "synthesize-start", data: {} });
+    sat._handleIncomingEvent(null, { type: "synthesize-chunk", data: { text: "Hello " } });
+    sat._handleIncomingEvent(null, { type: "synthesize-chunk", data: { text: "world!" } });
+    assert.equal(synthEvents.length, 0);
+    sat._handleIncomingEvent(null, { type: "synthesize-stop", data: {} });
+    assert.equal(synthEvents.length, 1);
+    assert.equal(synthEvents[0].text, "Hello world!");
+    assert.equal(synthEvents[0].streamed, true);
+
+    // 4. pipelineError after transcript finalizes pending Thinking message cleanly (keeps user's transcript!)
+    assistant.wyoming.emit("wakeDetected", { name: "alexa" });
+    assistant.wyoming.emit("transcript", { text: "Mach das Licht an" });
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].payload.thinking, true);
+    assistant.wyoming.emit("pipelineError", { code: "intent-failed", text: "Service unavailable" });
+    assert.equal(edits.length, 2);
+    assert.equal(edits[1].targetId, "msg-3");
+    assert.equal(edits[1].payload.text, "Error: Service unavailable");
+    assert.equal(edits[1].payload.replyTo.prompt, "Mach das Licht an");
+    assert.equal(edits[1].payload.replyTo.voiceInput, true);
+  });
 });
