@@ -3093,4 +3093,217 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
     assert.equal(edits[1].payload.replyTo.prompt, "Mach das Licht an");
     assert.equal(edits[1].payload.replyTo.voiceInput, true);
   });
+
+  it("exposes Streamable HTTP MCP /mcp with send_chat_message & auto-discovered web_search, and ignores old historical /ai commands on reconnect", async () => {
+    const mockHaWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise((r) => mockHaWss.once("listening", r));
+    const haPort = mockHaWss.address().port;
+
+    const convCalls = [];
+    mockHaWss.on("connection", (ws) => {
+      ws.send(JSON.stringify({ type: "auth_required" }));
+      ws.on("message", (raw) => {
+        const m = JSON.parse(raw.toString("utf8"));
+        if (m.type === "auth") {
+          ws.send(JSON.stringify({ type: "auth_ok" }));
+        } else if (m.type === "subscribe_events") {
+          ws.send(JSON.stringify({ id: m.id, type: "result", success: true, result: null }));
+        } else if (m.type === "get_states") {
+          ws.send(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              success: true,
+              result: [
+                {
+                  entity_id: "conversation.google_ai_conversation_3",
+                  state: "unknown",
+                  attributes: { friendly_name: "P2P Web Search" },
+                },
+              ],
+            })
+          );
+        } else if (m.type === "assist_pipeline/pipeline/list") {
+          ws.send(JSON.stringify({ id: m.id, type: "result", success: true, result: { pipelines: [] } }));
+        } else if (m.type === "conversation/process") {
+          convCalls.push(m);
+          ws.send(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              success: true,
+              result: {
+                response: {
+                  response_type: "action_done",
+                  speech: { plain: { speech: `Search result for: ${m.text} (https://youtu.be/abc123)` } },
+                },
+              },
+            })
+          );
+        }
+      });
+    });
+
+    const assistant = new HomeAssistantVoiceAssistant({
+      name: "AI Bot",
+      haUrl: `ws://127.0.0.1:${haPort}/api/websocket`,
+      haToken: "tok-mcp",
+      wyomingHost: "127.0.0.1",
+      wyomingPort: 0,
+      uiHost: "127.0.0.1",
+      uiPort: 0,
+    });
+    const { ui } = await assistant.start();
+    const mcpUrl = `http://127.0.0.1:${ui.port}/mcp`;
+
+    try {
+      await new Promise((r) => setTimeout(r, 120));
+
+      // 1. GET /mcp -> 405 (stateless Streamable HTTP, no SSE stream)
+      const getRes = await fetch(mcpUrl, { method: "GET" });
+      assert.equal(getRes.status, 405);
+
+      // 2. initialize
+      const initRes = await fetch(mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "ha-mcp-test", version: "1.0" },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+      const sessionId = initRes.headers.get("mcp-session-id");
+      assert.ok(sessionId && sessionId.length > 8, "expected Mcp-Session-Id header");
+      const initBody = await initRes.json();
+      assert.equal(initBody.result.protocolVersion, "2025-03-26");
+      assert.equal(initBody.result.serverInfo.name, "p2p-direct-voice-chat");
+
+      // 3. notifications/initialized -> 202 Accepted
+      const notifRes = await fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      });
+      assert.equal(notifRes.status, 202);
+
+      // 4. tools/list -> exposes both send_chat_message and auto-discovered web_search
+      const listRes = await fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      assert.equal(listRes.status, 200);
+      const listBody = await listRes.json();
+      const toolNames = listBody.result.tools.map((t) => t.name);
+      assert.deepEqual(toolNames, ["send_chat_message", "web_search"]);
+
+      // 5. tools/call send_chat_message while disconnected -> isError: true
+      const disconnCall = await fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "send_chat_message", arguments: { message: "hello" } },
+        }),
+      });
+      assert.equal((await disconnCall.json()).result.isError, true);
+
+      // 6. Connect mock room bot and call send_chat_message -> posts to room chat
+      const sentTexts = [];
+      assistant.bot = {
+        peerId: "bot-self",
+        inVoice: true,
+        getPeers: () => [],
+        sendText: (t) => {
+          sentTexts.push(t);
+          return { id: `c-${sentTexts.length}` };
+        },
+      };
+      assistant.roomState = "connected";
+      assistant._roomConnectedAtMs = Date.now();
+
+      const sendCall = await fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "send_chat_message",
+            arguments: {
+              title: "Jamiroquai – Virtual Insanity",
+              message: "https://www.youtube.com/watch?v=4JkIs37a2JE",
+            },
+          },
+        }),
+      });
+      const sendBody = await sendCall.json();
+      assert.equal(sendBody.result.isError, false);
+      assert.deepEqual(sentTexts, ["Jamiroquai – Virtual Insanity\nhttps://www.youtube.com/watch?v=4JkIs37a2JE"]);
+
+      // 7. tools/call web_search -> routes to discovered P2P Web Search conversation agent
+      const searchCall = await fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "web_search", arguments: { query: "Virtual Insanity YouTube" } },
+        }),
+      });
+      const searchBody = await searchCall.json();
+      assert.equal(searchBody.result.isError, false);
+      assert.match(searchBody.result.content[0].text, /youtu\.be\/abc123/);
+      assert.equal(convCalls.length, 1);
+      assert.equal(convCalls[0].agent_id, "conversation.google_ai_conversation_3");
+
+      // 8. DELETE /mcp -> 204
+      const delRes = await fetch(mcpUrl, { method: "DELETE", headers: { "Mcp-Session-Id": sessionId } });
+      assert.equal(delRes.status, 204);
+
+      // 9. Historical /ai replay guard: old CRDT messages before _roomConnectedAtMs - 15s are ignored
+      let askCalled = 0;
+      assistant.askText = async () => {
+        askCalled += 1;
+        return { text: "ok" };
+      };
+      assistant._onRoomMessage({
+        type: "chat",
+        author: "peer-leo",
+        authorName: "leo",
+        ts: assistant._roomConnectedAtMs - 60_000,
+        payload: { text: "/ai stale historical prompt" },
+      });
+      assert.equal(askCalled, 0, "stale pre-connect /ai command must not be replayed on reconnect");
+
+      assistant._onRoomMessage({
+        type: "chat",
+        author: "peer-leo",
+        authorName: "leo",
+        ts: assistant._roomConnectedAtMs + 1000,
+        payload: { text: "/ai fresh prompt" },
+      });
+      assert.equal(askCalled, 1, "fresh /ai command must run normally");
+
+      assistant.bot = null;
+      assistant.roomState = "disconnected";
+    } finally {
+      await assistant.stop();
+      await new Promise((r) => mockHaWss.close(r));
+    }
+  });
 });

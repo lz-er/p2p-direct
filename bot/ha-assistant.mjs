@@ -16,6 +16,7 @@
  * using `SUPERVISOR_TOKEN` automatically.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -26,6 +27,7 @@ import { P2PBot, VOICE_SAMPLE_RATE } from "./sdk.mjs";
 import { WyomingSatelliteServer } from "./wyoming.mjs";
 
 const NO_CONTROL_PIPELINE_RE = /no[\s_-]*control|chat[\s_-]*only|read[\s_-]*only/i;
+const WEB_SEARCH_AGENT_RE = /p2p[\s_-]*web[\s_-]*search/i;
 
 function resolveDefaultStateFile() {
   try {
@@ -287,6 +289,7 @@ export function parseHaCliArgs(argv) {
     wakeWordEnabled: env.WAKE_WORD_ENABLED !== "0",
     wakeWordLabel: env.WAKE_WORD_LABEL || "",
     noControlPipeline: env.HA_NO_CONTROL_PIPELINE || "",
+    webSearchAgent: env.HA_WEB_SEARCH_AGENT || "",
     stateFile: env.P2P_STATE_FILE !== undefined ? env.P2P_STATE_FILE : resolveDefaultStateFile(),
     timerListEntities: env.HA_TIMER_LIST_ENTITIES
       ? env.HA_TIMER_LIST_ENTITIES.split(",").map((s) => s.trim()).filter(Boolean)
@@ -317,6 +320,7 @@ export function parseHaCliArgs(argv) {
     else if (f === "--no-wake-word") { args.wakeWordEnabled = false; }
     else if (f === "--wake-word-label" && next) { args.wakeWordLabel = next; i++; }
     else if (f === "--no-control-pipeline" && next) { args.noControlPipeline = next; i++; }
+    else if (f === "--web-search-agent" && next) { args.webSearchAgent = next; i++; }
     else if (f === "--state-file" && next) { args.stateFile = next; i++; }
     else if (f === "--timer-list-entities" && next) {
       args.timerListEntities = next.split(",").map((s) => s.trim()).filter(Boolean);
@@ -344,6 +348,7 @@ export class HomeAssistantWsClient extends EventEmitter {
     wyomingName = "p2p-direct-voice",
     timerListEntities = [],
     noControlPipeline = "",
+    webSearchAgent = "",
   } = {}) {
     super();
     this.haUrl = String(haUrl || "").replace(/\/+$/, "");
@@ -352,6 +357,7 @@ export class HomeAssistantWsClient extends EventEmitter {
     this.passphraseHelper = String(passphraseHelper || "").trim();
     this.wyomingName = String(wyomingName || "p2p-direct-voice").trim() || "p2p-direct-voice";
     this.configuredNoControlPipeline = String(noControlPipeline || "").trim();
+    this.configuredWebSearchAgent = String(webSearchAgent || "").trim();
     this._assistantSelectPattern = buildAssistantSelectPattern(this.wyomingName);
     this._satelliteEntityPattern = buildSatelliteEntityPattern(this.wyomingName);
     const cleanedTimerEntities = Array.isArray(timerListEntities)
@@ -379,6 +385,7 @@ export class HomeAssistantWsClient extends EventEmitter {
     this.pipelineTtsEngine = "";
     this.satelliteEntityId = "";
     this.satelliteDeviceId = "";
+    this.webSearchAgentId = "";
     this.wakeWordId = "";
     this.wakeWordLabel = "";
     this.wakeWordEntity = "";
@@ -604,6 +611,12 @@ export class HomeAssistantWsClient extends EventEmitter {
           this.satelliteDeviceId = "";
           this._resolveSatelliteDeviceId().catch(() => {});
         }
+      } else if (this._matchesWebSearchAgent(entityId, d.new_state)) {
+        if (!d.new_state) {
+          if (this.webSearchAgentId === entityId) this.webSearchAgentId = "";
+        } else {
+          this.webSearchAgentId = entityId;
+        }
       } else if (this._isTimerListAllowed(entityId)) {
         const oldRaw = String(d.old_state?.state ?? "").trim();
         const wasAvailable = Boolean(d.old_state) && !/^(unavailable|unknown)$/i.test(oldRaw);
@@ -647,6 +660,37 @@ export class HomeAssistantWsClient extends EventEmitter {
       this.pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, type, ...extra }));
     });
+  }
+
+  _matchesWebSearchAgent(entityId, stateObj) {
+    const eid = String(entityId || "").trim();
+    if (!eid.startsWith("conversation.")) return false;
+    const friendlyName = String(stateObj?.attributes?.friendly_name || "").trim();
+    if (this.configuredWebSearchAgent) {
+      const cfg = this.configuredWebSearchAgent.toLowerCase();
+      return eid.toLowerCase() === cfg || friendlyName.toLowerCase() === cfg;
+    }
+    return WEB_SEARCH_AGENT_RE.test(eid) || WEB_SEARCH_AGENT_RE.test(friendlyName);
+  }
+
+  async refreshWebSearchAgent() {
+    if (!this.authenticated) return this.webSearchAgentId;
+    try {
+      const states = await this.call("get_states", {}, { timeoutMs: 4000 });
+      if (Array.isArray(states)) {
+        let found = "";
+        for (const st of states) {
+          if (this._matchesWebSearchAgent(st?.entity_id, st)) {
+            found = st.entity_id;
+            break;
+          }
+        }
+        this.webSearchAgentId = found;
+      }
+    } catch {
+      // Best-effort lookup
+    }
+    return this.webSearchAgentId;
   }
 
   _isTimerListAllowed(entityId) {
@@ -836,6 +880,8 @@ export class HomeAssistantWsClient extends EventEmitter {
           }
         } else if (this._satelliteEntityPattern.test(String(st.entity_id || ""))) {
           this.satelliteEntityId = st.entity_id;
+        } else if (this._matchesWebSearchAgent(st.entity_id, st)) {
+          this.webSearchAgentId = st.entity_id;
         } else if (this._isTimerListAllowed(st.entity_id)) {
           const meta = this._upsertTimerListMeta(st.entity_id, st);
           if (meta.available) {
@@ -1215,10 +1261,12 @@ export class HomeAssistantWsClient extends EventEmitter {
     return true;
   }
 
-  async askConversation(text, { conversationId = null } = {}) {
+  async askConversation(text, { conversationId = null, agentId = "", timeoutMs = 45000 } = {}) {
     const payload = { text: String(text || "").trim() };
     if (conversationId) payload.conversation_id = conversationId;
-    const res = await this.call("conversation/process", payload);
+    const cleanAgentId = String(agentId || "").trim();
+    if (cleanAgentId) payload.agent_id = cleanAgentId;
+    const res = await this.call("conversation/process", payload, { timeoutMs });
     const speech =
       res?.response?.speech?.plain?.speech ||
       res?.response?.speech?.ssml?.speech ||
@@ -1364,6 +1412,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       wakeWordEnabled: options.wakeWordEnabled !== false,
       wakeWordLabel: options.wakeWordLabel || "",
       noControlPipeline: options.noControlPipeline || "",
+      webSearchAgent: options.webSearchAgent || "",
       stateFile: options.stateFile !== undefined ? String(options.stateFile || "") : "",
       timerListEntities: Array.isArray(options.timerListEntities) ? options.timerListEntities : [],
       allowedSpeakers: Array.isArray(options.allowedSpeakers) ? options.allowedSpeakers : [],
@@ -1377,6 +1426,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this.roomState = "disconnected"; // disconnected | connecting | connected | error
     this.roomError = "";
     this.controlMsgId = null;
+    this._roomConnectedAtMs = 0;
 
     this.wakeWordEnabled = this.options.wakeWordEnabled;
     this.pipelineName = "";
@@ -1428,6 +1478,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
       wyomingName: this.options.wyomingName,
       timerListEntities: this.options.timerListEntities,
       noControlPipeline: this.options.noControlPipeline,
+      webSearchAgent: this.options.webSearchAgent,
     });
     this.haClient.on("roomHelperChanged", ({ roomLink, passphrase }) => {
       if (roomLink) {
@@ -1547,6 +1598,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
 
     try {
       const ready = await bot.connect();
+      this._roomConnectedAtMs = Date.now();
       this.roomState = "connected";
       bot.joinVoice({ muted: this.muted });
 
@@ -1588,6 +1640,7 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     this._currentVoiceTranscript = "";
     this._pendingVoiceMsgId = null;
     this._voiceTurnReplyPosted = false;
+    this._roomConnectedAtMs = 0;
     this.controlMsgId = null;
     if (this.mixer) {
       this.mixer.destroy();
@@ -2332,6 +2385,14 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
   _onRoomMessage(msg) {
     if (msg.type !== "chat" || typeof msg.payload?.text !== "string") return;
     if (msg.author && this.bot && msg.author === this.bot.peerId) return;
+    if (
+      typeof msg.ts === "number" &&
+      msg.ts > 0 &&
+      this._roomConnectedAtMs > 0 &&
+      msg.ts < this._roomConnectedAtMs - 15000
+    ) {
+      return;
+    }
     const raw = msg.payload.text.trim();
     const lower = raw.toLowerCase();
     if (
@@ -2758,6 +2819,11 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
         mode: this.wyoming.pipelineMode,
       },
       homeAssistant: this.haClient.getStatus(),
+      mcp: {
+        endpoint: "/mcp",
+        tools: this._getMcpTools().map((t) => t.name),
+        webSearchAgentId: this.haClient.webSearchAgentId || "",
+      },
       timerLists: this.haClient.getTimerLists(),
       audio: {
         lastRms: this.audioStats.lastRms,
@@ -2811,12 +2877,290 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     return raw ? JSON.parse(raw) : {};
   }
 
+  _getMcpTools() {
+    const tools = [
+      {
+        name: "send_chat_message",
+        description:
+          "Send a text message, clickable link (such as a YouTube music video), code block, command, recipe, table, or detailed answer directly into the active P2P voice room text chat. Supports full Markdown. Call this tool whenever the user asks to send, write, or post something in the chat, or when sharing URLs, code, or long text that is better read than spoken aloud. After calling this tool, reply verbally with only a brief spoken confirmation like 'I dropped it in the chat!' instead of reading URLs or code aloud.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            message: {
+              type: "string",
+              description: "Full Markdown text, link, or fenced code block to post into the P2P room chat.",
+            },
+            title: {
+              type: "string",
+              description: "Optional short heading or filename shown above the message.",
+            },
+          },
+          required: ["message"],
+        },
+      },
+    ];
+    if (this.haClient.webSearchAgentId) {
+      tools.push({
+        name: "web_search",
+        description:
+          "Search the live web with Google Search for up-to-date facts, news, documentation, or real clickable URLs (like YouTube music videos). Call this whenever you need current information or a verified link.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "The search query or question to look up on Google Search.",
+            },
+          },
+          required: ["query"],
+        },
+      });
+    }
+    return tools;
+  }
+
+  async _handleMcpRpcMessage(msg) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      };
+    }
+    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+    const method = String(msg.method || "").trim();
+    const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+
+    // Notifications (no id) require no JSON-RPC response payload
+    if (!hasId) {
+      return null;
+    }
+
+    if (method === "initialize") {
+      const clientVer =
+        typeof params.protocolVersion === "string" && params.protocolVersion.trim()
+          ? params.protocolVersion.trim()
+          : "2025-03-26";
+      return {
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: clientVer,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: {
+            name: "p2p-direct-voice-chat",
+            version: "1.0.0",
+          },
+        },
+      };
+    }
+
+    if (method === "ping") {
+      return { jsonrpc: "2.0", id: msg.id, result: {} };
+    }
+
+    if (method === "tools/list") {
+      if (!this.haClient.webSearchAgentId && this.haClient.authenticated) {
+        await this.haClient.refreshWebSearchAgent().catch(() => {});
+      }
+      return {
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: this._getMcpTools() },
+      };
+    }
+
+    if (method === "tools/call") {
+      const toolName = String(params.name || "").trim();
+      const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+
+      if (toolName === "send_chat_message") {
+        const message = String(args.message ?? args.text ?? "").trim();
+        const title = String(args.title ?? "").trim();
+        const out = this.sendRoomChat(message, {
+          title,
+          speaker: this.options.name || "AI",
+        });
+        if (!out.ok) {
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: out.error || "Could not send chat message." }],
+              isError: true,
+            },
+          };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `Posted message to the P2P room chat (${out.chunks} chunk${out.chunks === 1 ? "" : "s"}).`,
+              },
+            ],
+            isError: false,
+          },
+        };
+      }
+
+      if (toolName === "web_search") {
+        const query = String(args.query ?? args.q ?? "").trim();
+        if (!query) {
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: "Search query is empty." }],
+              isError: true,
+            },
+          };
+        }
+        if (!this.haClient.authenticated) {
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: "Home Assistant search bridge is not connected." }],
+              isError: true,
+            },
+          };
+        }
+        const agentId =
+          this.haClient.webSearchAgentId || (await this.haClient.refreshWebSearchAgent().catch(() => ""));
+        if (!agentId) {
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: "Web search agent is not configured in Home Assistant." }],
+              isError: true,
+            },
+          };
+        }
+        try {
+          const searchRes = await this.haClient.askConversation(query, {
+            agentId,
+            timeoutMs: 30000,
+          });
+          this._pushLog("action", "Web Search", query.slice(0, 90));
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: searchRes.text || "No search results found." }],
+              isError: false,
+            },
+          };
+        } catch (err) {
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: `Web search failed: ${err?.message || String(err)}` }],
+              isError: true,
+            },
+          };
+        }
+      }
+
+      return {
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: `Unknown tool: ${toolName}` },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  async _handleMcpHttpRequest(req, res) {
+    if (req.method === "GET") {
+      res.writeHead(405, {
+        Allow: "POST, DELETE",
+        "Content-Type": "application/json; charset=utf-8",
+      });
+      res.end(JSON.stringify({ error: "Method Not Allowed: use POST for Streamable HTTP MCP" }));
+      return;
+    }
+    if (req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST, DELETE" });
+      res.end();
+      return;
+    }
+
+    let body;
+    try {
+      body = await this._readJsonBody(req);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        })
+      );
+      return;
+    }
+
+    const incomingSessionId = String(req.headers["mcp-session-id"] || "").trim();
+    const isBatch = Array.isArray(body);
+    const items = isBatch ? body : [body];
+    const hasInitialize = items.some((m) => m && typeof m === "object" && m.method === "initialize");
+    const sessionId = incomingSessionId || (hasInitialize ? crypto.randomUUID() : "");
+    const headers = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    };
+    if (sessionId) {
+      headers["Mcp-Session-Id"] = sessionId;
+    }
+
+    const responses = [];
+    for (const item of items) {
+      const reply = await this._handleMcpRpcMessage(item);
+      if (reply !== null) {
+        responses.push(reply);
+      }
+    }
+
+    if (responses.length === 0) {
+      const ackHeaders = { "Cache-Control": "no-store" };
+      if (sessionId) ackHeaders["Mcp-Session-Id"] = sessionId;
+      res.writeHead(202, ackHeaders);
+      res.end();
+      return;
+    }
+
+    res.writeHead(200, headers);
+    res.end(JSON.stringify(isBatch ? responses : responses[0]));
+  }
+
   async _handleHttpRequest(req, res) {
     const urlPath = (req.url || "/").split("?")[0];
     const sendJson = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify(obj));
     };
+
+    if (urlPath === "/mcp" || urlPath.endsWith("/mcp")) {
+      await this._handleMcpHttpRequest(req, res);
+      return;
+    }
 
     if (req.method === "GET" && (urlPath === "/" || urlPath === "/index.html")) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
