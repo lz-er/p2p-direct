@@ -506,4 +506,104 @@ describe("3-Peer End-to-End Zero-Server E2EE Peer-Hopping & Direct Upgrade", () 
       await charlie.disconnect();
     }
   });
+
+  it("never sends hop_ctrl to legacy pre-v41 peers, excludes them from mediation/hosting, and upgrades v41/v42 peers on first hop_ctrl", async () => {
+    const meshKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
+    const modern = await createOfflineBot({ peerId: "peer-modern", name: "Modern Browser", meshKey });
+    const legacyBot = await createOfflineBot({
+      peerId: "bot-legacy",
+      name: "Legacy v39 HA Bot",
+      isBot: true,
+      meshKey,
+    });
+    // Simulate real pre-v41 bot behavior: v36-v40 never sends hop_ctrl/neighbors
+    legacyBot._broadcastDirectNeighborsToDirectPeers = () => {};
+    const v42Peer = await createOfflineBot({ peerId: "peer-v42", name: "v42 Peer", meshKey });
+
+    // Simulate legacy v39 hello (no phop, no directPeers, no canHost)
+    modern._recordPeerHopCapsFromSignal({
+      t: "hello",
+      from: "bot-legacy",
+      name: "Legacy v39 HA Bot",
+      pk: legacyBot.status.e2ee.publicKey,
+      peers: [],
+      relays: [],
+    });
+    assert.equal(modern._isPeerHopCapable("bot-legacy"), false);
+    assert.equal(modern.peerHostCapable.get("bot-legacy"), false);
+
+    // Connect modern <-> legacyBot and record every string sent from modern to legacyBot
+    const sentToLegacy = [];
+    const wireLegacy = connectDirectBots(modern, legacyBot, {
+      onForwardAtoB: (_label, data) => {
+        if (typeof data === "string") sentToLegacy.push(data);
+      },
+    });
+
+    try {
+      // Zero hop_ctrl or hop_data frames may ever be transmitted to the legacy peer!
+      assert.equal(
+        sentToLegacy.some((s) => s.startsWith('{"kind":"hop_')),
+        false,
+        "Modern peer must NEVER send hop_ctrl/hop_data to a legacy pre-v41 peer"
+      );
+      assert.equal(
+        modern._sendHopCtrlToDirectPeer("bot-legacy", { op: "neighbors", peers: ["bot-legacy"] }),
+        false,
+        "_sendHopCtrlToDirectPeer must refuse legacy peers"
+      );
+
+      // Legacy bot must NOT be elected as Signaling Host or selected as Peer-Hop mediator
+      const hostInfo = modern.getElectedHostInfo();
+      assert.equal(hostInfo.hostPeerId, "peer-modern", "Legacy pre-v41 bot must NOT be elected Signaling Host");
+      modern.peerDirectNeighbors.set("bot-legacy", new Set(["peer-modern", "peer-remote"]));
+      assert.deepEqual(
+        modern._pickPeerHopMediators("peer-remote"),
+        [],
+        "Legacy pre-v41 bot must NOT be selected as a Peer-Hop mediator"
+      );
+
+      // v41/v42 interop: offer arrives BEFORE hello (no phop field) -> initially treated as legacy,
+      // then v42 sends hop_ctrl/neighbors -> modern upgrades capability & replies once without looping!
+      modern._recordPeerHopCapsFromSignal({
+        t: "offer",
+        from: "peer-v42",
+        name: "v42 Peer",
+        pk: v42Peer.status.e2ee.publicKey,
+      });
+      assert.equal(modern._isPeerHopCapable("peer-v42"), false);
+
+      const modernToV42HopCtrls = [];
+      const wireV42 = connectDirectBots(modern, v42Peer, {
+        onForwardAtoB: (_label, data) => {
+          if (typeof data === "string" && data.startsWith('{"kind":"hop_ctrl"')) {
+            modernToV42HopCtrls.push(JSON.parse(data));
+          }
+        },
+      });
+      assert.equal(modern._isPeerHopCapable("peer-v42"), true, "Incoming hop_ctrl from v42 must upgrade capability");
+      assert.equal(modernToV42HopCtrls.length, 1, "Modern must send exactly 1 catch-up hop_ctrl/neighbors reply (no loop)");
+      assert.equal(modernToV42HopCtrls[0].op, "neighbors");
+
+      // Legacy peer still received ZERO hop_ctrl frames even after peer-v42 connected!
+      assert.equal(
+        sentToLegacy.some((s) => s.startsWith('{"kind":"hop_')),
+        false,
+        "Broadcasting updated direct neighbors must continue skipping legacy peers"
+      );
+
+      // Verify app.js advertises phop: true and guards hop_ctrl sends with _isPeerHopCapable
+      const appSrc = await readFile(path.resolve(__dirname, "..", "app.js"), "utf8");
+      const phopMatches = [...appSrc.matchAll(/\bphop:\s*true\b/g)];
+      assert.ok(phopMatches.length >= 6, `Expected >= 6 phop: true signaling sites in app.js, found ${phopMatches.length}`);
+      assert.match(appSrc, /_isPeerHopCapable\(/);
+
+      wireV42.a.dc.close();
+      wireLegacy.a.dc.close();
+    } finally {
+      await modern.disconnect();
+      await legacyBot.disconnect();
+      await v42Peer.disconnect();
+    }
+  });
 });

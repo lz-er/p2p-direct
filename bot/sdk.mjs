@@ -17,7 +17,53 @@ import {
   hasUserOwnedRelay,
   resolveRelayUrls,
 } from "../mqtt_relay.js";
-import {
+let _peerHopMod = null;
+try {
+  _peerHopMod = await import("../peer_hop.js");
+} catch (err) {
+  if (err?.code !== "ERR_MODULE_NOT_FOUND") throw err;
+  console.warn(
+    "[p2p-bot] ../peer_hop.js not found — using built-in compatibility fallback (copy peer_hop.js alongside wasm_client.js for full Peer-Hop support)"
+  );
+  const RANKS = { direct: 3, "peer-hop": 2, relay: 1 };
+  const norm = (t) => (t === "direct" || t === "peer-hop" || t === "relay" ? t : "direct");
+  _peerHopMod = {
+    HOST_SIGNALING_SETTLE_MS: 4500,
+    PEER_HOP_DATA_CHUNK_SIZE: 11_000,
+    normalizeTransportKind: norm,
+    canReplaceTransport: (a, b) => (RANKS[norm(b)] || 0) >= (RANKS[norm(a)] || 0),
+    isTransportUpgrade: (a, b) => (RANKS[norm(b)] || 0) > (RANKS[norm(a)] || 0),
+    computeDirectUpgradeDelayMs: (n) =>
+      [20_000, 40_000, 60_000, 120_000][Math.min(Math.max(0, Number(n) || 0), 3)],
+    encodePeerHopVoicePacket: () => null,
+    isPeerHopVoicePacket: (b) =>
+      Boolean(b && b.byteLength >= 8 && b[0] === 0x50 && b[1] === 0x48 && b[2] === 0x01),
+    decodePeerHopVoicePacket: () => null,
+    decrementPeerHopVoiceTtl: () => null,
+    encodeHopCtrl: (fields) => JSON.stringify({ kind: "hop_ctrl", ...fields }),
+    encodeHopData: (fields) => JSON.stringify({ kind: "hop_data", ...fields }),
+    tryParseHopFrame: (raw) => {
+      if (typeof raw !== "string") return null;
+      if (!raw.startsWith('{"kind":"hop_ctrl"') && !raw.startsWith('{"kind":"hop_data"')) return null;
+      try {
+        const p = JSON.parse(raw);
+        return p && (p.kind === "hop_ctrl" || p.kind === "hop_data") ? p : null;
+      } catch {
+        return null;
+      }
+    },
+    selectPeerHopMediators: () => [],
+    electRoomSignalingHost: ({ selfPeerId, selfIsBot = false, selfCanHost = true }) => ({
+      hostPeerId: selfPeerId || null,
+      isSelfHost: Boolean(selfPeerId),
+      hostIsBot: Boolean(selfIsBot),
+      hostCanHost: selfCanHost !== false,
+      candidates: selfPeerId ? [selfPeerId] : [],
+    }),
+    shouldDisconnectSignalingBroker: () => ({ shouldPark: false, reason: "peer-hop-module-missing" }),
+  };
+}
+const {
   HOST_SIGNALING_SETTLE_MS,
   PEER_HOP_DATA_CHUNK_SIZE,
   canReplaceTransport,
@@ -34,7 +80,7 @@ import {
   selectPeerHopMediators,
   shouldDisconnectSignalingBroker,
   tryParseHopFrame,
-} from "../peer_hop.js";
+} = _peerHopMod;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1099,6 +1145,7 @@ export class P2PBot extends EventEmitter {
     // Optional Elected Host Signaling state
     this.electedHostPeerId = null;
     this.signalingParkedForHost = false;
+    this.peerHopCapable = new Map(); // peerId -> boolean (false for legacy pre-v41 peers)
     this.peerHostCapable = new Map();
     this.peerConnectedAt = new Map();
     this._relayUrls = [];
@@ -1211,7 +1258,7 @@ export class P2PBot extends EventEmitter {
         roomTopic,
         urls,
         onMessage: (sealedPayload) => {
-          this._handleSealedRoomSignal(sealedPayload).catch((err) => this.emit("error", err));
+          this._handleSealedRoomSignal(sealedPayload).catch((err) => this._emitSafeError(err));
         },
         onBinaryMessage: (bytes, brokerUrl) => {
           this._handleIncomingRelayBinary(bytes, brokerUrl);
@@ -1229,7 +1276,7 @@ export class P2PBot extends EventEmitter {
       roomTopic,
       urls,
       onMessage: (sealedPayload) => {
-        this._handleSealedRoomSignal(sealedPayload).catch((err) => this.emit("error", err));
+        this._handleSealedRoomSignal(sealedPayload).catch((err) => this._emitSafeError(err));
       },
       onBinaryMessage: (bytes, brokerUrl) => {
         this._handleIncomingRelayBinary(bytes, brokerUrl);
@@ -1307,6 +1354,7 @@ export class P2PBot extends EventEmitter {
     this.directUpgradeState.clear();
     this.electedHostPeerId = null;
     this.signalingParkedForHost = false;
+    this.peerHopCapable.clear();
     this.peerHostCapable.clear();
     this.peerConnectedAt.clear();
     for (const [, entry] of this.directPeers) {
@@ -1751,14 +1799,14 @@ export class P2PBot extends EventEmitter {
     child.stderr.on("data", (errBuf) => {
       const msg = errBuf.toString("utf8").trim();
       if (msg) {
-        this.emit("error", new Error(`ffmpeg: ${msg}`));
+        this._emitSafeError(new Error(`ffmpeg: ${msg}`));
       }
     });
     child.on("error", (err) => {
       if (this.pacer.activeChild === child) {
         this.pacer.activeChild = null;
       }
-      this.emit("error", err);
+      this._emitSafeError(err);
     });
     child.on("close", () => {
       if (this.pacer.activeChild === child) {
@@ -1866,6 +1914,15 @@ export class P2PBot extends EventEmitter {
     }
   }
 
+  _emitSafeError(err) {
+    const errorObj = err instanceof Error ? err : new Error(String(err || "Unknown P2PBot error"));
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", errorObj);
+    } else {
+      console.warn("[p2p-bot] Non-fatal error:", errorObj.message);
+    }
+  }
+
   _sendRoomSignal(msgObj) {
     if (!this.wasm || !this.status) return;
     const hasBroker = Boolean(
@@ -1913,7 +1970,46 @@ export class P2PBot extends EventEmitter {
     return ids;
   }
 
+  _isPeerHopCapable(peerId) {
+    return this.peerHopCapable.get(peerId) !== false;
+  }
+
+  _recordPeerHopCapsFromSignal(msg) {
+    const pid = msg?.from;
+    if (!pid) return;
+    const supportsHop =
+      msg.phop === true || Array.isArray(msg.directPeers) || typeof msg.canHost === "boolean";
+    if (supportsHop) {
+      const prev = this.peerHopCapable.get(pid);
+      this.peerHopCapable.set(pid, true);
+      if (typeof msg.canHost === "boolean") {
+        this.peerHostCapable.set(pid, msg.canHost);
+      } else if (prev === false && this.peerHostCapable.get(pid) === false) {
+        this.peerHostCapable.delete(pid);
+      }
+      if (prev === false) {
+        const entry = this.directPeers.get(pid);
+        if (entry && !entry.superseded && entry.transport === "direct" && entry.dc?.readyState === "open") {
+          this._sendHopCtrlToDirectPeer(pid, {
+            op: "neighbors",
+            peers: this._getOpenDirectPeerIds(),
+            canHost: this._canSelfHostSignaling(),
+          });
+        }
+        this._reconcileHostSignalingRole();
+      }
+      return;
+    }
+    if (!this.peerHopCapable.has(pid)) {
+      this.peerHopCapable.set(pid, false);
+      if (!this.peerHostCapable.has(pid)) {
+        this.peerHostCapable.set(pid, false);
+      }
+    }
+  }
+
   _sendHopCtrlToDirectPeer(directPeerId, ctrlFields) {
+    if (!this._isPeerHopCapable(directPeerId)) return false;
     const entry = this.directPeers.get(directPeerId);
     if (!entry || entry.superseded || entry.transport !== "direct" || entry.dc?.readyState !== "open") {
       return false;
@@ -1935,6 +2031,7 @@ export class P2PBot extends EventEmitter {
       canHost: this._canSelfHostSignaling(),
     });
     for (const pid of peers) {
+      if (!this._isPeerHopCapable(pid)) continue;
       const entry = this.directPeers.get(pid);
       if (entry && entry.dc?.readyState === "open") {
         try {
@@ -1952,6 +2049,10 @@ export class P2PBot extends EventEmitter {
     for (const p of this.status?.peers || []) {
       if (p?.isBot && p.peerId) botPeerIds.add(p.peerId);
     }
+    const excluded = excludeMediators ? new Set(excludeMediators) : new Set();
+    for (const [pid, capable] of this.peerHopCapable.entries()) {
+      if (capable === false) excluded.add(pid);
+    }
     return selectPeerHopMediators({
       selfPeerId: this.status.peerId,
       targetPeerId,
@@ -1959,7 +2060,7 @@ export class P2PBot extends EventEmitter {
       peerNeighbors: this.peerDirectNeighbors,
       indirectPeers: this.status.indirectPeers || [],
       botPeerIds,
-      excludeMediators,
+      excludeMediators: excluded,
     });
   }
 
@@ -2090,6 +2191,22 @@ export class P2PBot extends EventEmitter {
     const selfId = this.status.peerId;
     const fromDirectId = fromDirectEntry.peerId;
 
+    const prevHopCapable = this.peerHopCapable.get(fromDirectId);
+    this.peerHopCapable.set(fromDirectId, true);
+    if (prevHopCapable === false) {
+      if (
+        this.peerHostCapable.get(fromDirectId) === false &&
+        !(hop.kind === "hop_ctrl" && hop.op === "neighbors" && typeof hop.canHost === "boolean")
+      ) {
+        this.peerHostCapable.delete(fromDirectId);
+      }
+      this._sendHopCtrlToDirectPeer(fromDirectId, {
+        op: "neighbors",
+        peers: this._getOpenDirectPeerIds(),
+        canHost: this._canSelfHostSignaling(),
+      });
+    }
+
     if (hop.kind === "hop_ctrl") {
       const op = String(hop.op || "");
       if (op === "neighbors") {
@@ -2148,6 +2265,15 @@ export class P2PBot extends EventEmitter {
             from: dstId,
             to: srcId,
             reason: "no-direct-link",
+          });
+          return;
+        }
+        if (!this._isPeerHopCapable(dstId)) {
+          this._sendHopCtrlToDirectPeer(fromDirectId, {
+            op: "reject",
+            from: dstId,
+            to: srcId,
+            reason: "unsupported",
           });
           return;
         }
@@ -2248,7 +2374,7 @@ export class P2PBot extends EventEmitter {
       if (op === "sig" && typeof hop.sealed === "string" && hop.sealed) {
         if (dstId === selfId) {
           this._handleSealedRoomSignal(hop.sealed, /* allowViaPeerHop = */ true).catch((err) =>
-            this.emit("error", err)
+            this._emitSafeError(err)
           );
           return;
         }
@@ -2284,6 +2410,7 @@ export class P2PBot extends EventEmitter {
 
       // Mediator forwarding: anti-spoof + direct-only
       if (srcId !== fromDirectId || dstId === fromDirectId) return;
+      if (!this._isPeerHopCapable(dstId)) return;
       const dstEntry = this.directPeers.get(dstId);
       if (!dstEntry || dstEntry.superseded || dstEntry.transport !== "direct" || dstEntry.dc?.readyState !== "open") {
         return;
@@ -2697,6 +2824,7 @@ export class P2PBot extends EventEmitter {
       peers: Array.from(this.directPeers.keys()),
       directPeers: this._getOpenDirectPeerIds(),
       canHost: this._canSelfHostSignaling(),
+      phop: true,
       relays: status.connectedUrls || [],
       reply: Boolean(requestReply),
       ts: Date.now(),
@@ -2731,6 +2859,7 @@ export class P2PBot extends EventEmitter {
       case "hello": {
         if (!msg.from || !msg.pk) return;
         this._recordPeerVoiceCapsFromSignal(msg);
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         if (typeof msg.canHost === "boolean") {
@@ -2781,6 +2910,7 @@ export class P2PBot extends EventEmitter {
       }
       case "offer": {
         this._recordPeerVoiceCapsFromSignal(msg);
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         if (msg.from && msg.pk) {
           await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
@@ -2790,6 +2920,7 @@ export class P2PBot extends EventEmitter {
       }
       case "answer": {
         this._recordPeerVoiceCapsFromSignal(msg);
+        this._recordPeerHopCapsFromSignal(msg);
         await this._applyRoomAnswer(msg);
         break;
       }
@@ -2808,6 +2939,7 @@ export class P2PBot extends EventEmitter {
       case "relay-open": {
         if (!msg.from || !msg.pk) return;
         this._recordPeerVoiceCapsFromSignal(msg);
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         const existing = this.directPeers.get(msg.from);
@@ -2839,6 +2971,7 @@ export class P2PBot extends EventEmitter {
           to: msg.from,
           name: this.status.authorName,
           pk: this.status.e2ee.publicKey,
+          phop: true,
           relays: status?.connectedUrls || [],
         });
         await this._openRelayVirtualPeer(msg.from, msg.name || "Peer", msg.pk);
@@ -2847,6 +2980,7 @@ export class P2PBot extends EventEmitter {
       case "relay-ack": {
         if (!msg.from || !msg.pk) return;
         this._recordPeerVoiceCapsFromSignal(msg);
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         const pending = this.relayPendingOpens.get(msg.from);
@@ -2953,6 +3087,7 @@ export class P2PBot extends EventEmitter {
         to: targetPeerId,
         name: this.status.authorName,
         pk: this.status.e2ee.publicKey,
+        phop: true,
         relays: status?.connectedUrls || [],
       });
     };
@@ -3341,6 +3476,7 @@ export class P2PBot extends EventEmitter {
         to: targetPeerId,
         name: this.status.authorName,
         pk: this.status.e2ee.publicKey,
+        phop: true,
         relays: status?.connectedUrls || [],
         sdp: offer.sdp,
       });
@@ -3471,6 +3607,7 @@ export class P2PBot extends EventEmitter {
         to: msg.from,
         name: this.status.authorName,
         pk: this.status.e2ee.publicKey,
+        phop: true,
         relays: status?.connectedUrls || [],
         sdp: answer.sdp,
       });
@@ -4084,6 +4221,7 @@ export class P2PBot extends EventEmitter {
         this.directPeers.delete(peerId);
         this.peerVoiceCaps.delete(peerId);
         this.peerConnectedAt.delete(peerId);
+        this.peerHopCapable.delete(peerId);
         this.peerHostCapable.delete(peerId);
       }
       if (this.voiceChannels.get(peerId) === peerEntry.voiceDc) {
@@ -4131,7 +4269,7 @@ export class P2PBot extends EventEmitter {
         this._executeActions(res.actions);
         this._reconcilePeers();
       } catch (err) {
-        this.emit("error", err);
+        this._emitSafeError(err);
       }
     };
 

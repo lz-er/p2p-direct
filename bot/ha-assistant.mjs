@@ -1525,6 +1525,10 @@ export class HomeAssistantVoiceAssistant extends EventEmitter {
     });
     this.bot = bot;
 
+    bot.on("error", (err) => {
+      const msg = err?.message || String(err);
+      this._pushLog("error", "Bot", msg);
+    });
     bot.on("message", (msg) => this._onRoomMessage(msg));
     bot.on("interaction", (ev) => this._onRoomInteraction(ev));
     bot.on("peerJoin", () => this.syncChatCard(false));

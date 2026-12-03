@@ -2673,4 +2673,102 @@ describe("P2PBotBridge Standby Mode & HomeAssistantVoiceAssistant Integration", 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("never crashes on unencrypted/unknown wire frames in P2PBot, HomeAssistantVoiceAssistant, or P2PBotBridge", async () => {
+    const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "p2p_mesh.wasm");
+    const wasmBytes = fs.readFileSync(wasmPath);
+    const wasm = await SafeRustWasmMesh.loadFromBytes(wasmBytes);
+    const meshKey = crypto.randomBytes(32).toString("base64url");
+    const peerPub = crypto.randomBytes(32).toString("base64url");
+
+    const bot = new P2PBot({ roomLink: "#room=placeholder", name: "HA Bot", peerId: "bot-safe", isBot: true });
+    bot.wasm = wasm;
+    bot.status = wasm.call({
+      cmd: "init",
+      peerId: "bot-safe",
+      authorName: "HA Bot",
+      room: "safe-err-room",
+      meshKey,
+      passphraseMode: false,
+      autoMeshEnabled: false,
+      isBot: true,
+      x25519Secret: crypto.randomBytes(32).toString("base64url"),
+      entropy: crypto.randomBytes(32).toString("base64url"),
+    }).status;
+
+    const fakeDc = {
+      label: "p2p-mesh",
+      transport: "direct",
+      readyState: "open",
+      bufferedAmount: 0,
+      onmessage: null,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close() {
+        this.readyState = "closed";
+      },
+    };
+    const fakePc = {
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      onconnectionstatechange: null,
+      close() {
+        this.connectionState = "closed";
+      },
+    };
+
+    bot._attachDataChannel(fakePc, fakeDc, "peer-other", "Other", peerPub, false, null);
+
+    // 1. Even with ZERO error listeners attached, an unknown unencrypted frame must NOT throw/crash Node
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(" "));
+    try {
+      assert.doesNotThrow(() => {
+        fakeDc.onmessage({ data: JSON.stringify({ kind: "future_ctrl", op: "ping" }) });
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.ok(
+      warnings.some((w) => w.includes("rejected unencrypted wire frame kind 'future_ctrl'")),
+      "WASM must still reject unencrypted wire frames while _emitSafeError prevents unhandled crash"
+    );
+
+    // 2. When an error listener IS attached (e.g. HomeAssistantVoiceAssistant / P2PBotBridge), it receives the error
+    const receivedErrors = [];
+    bot.on("error", (err) => receivedErrors.push(err.message));
+    fakeDc.onmessage({ data: JSON.stringify({ kind: "future_ctrl", op: "ping2" }) });
+    assert.equal(receivedErrors.length, 1);
+    assert.match(receivedErrors[0], /rejected unencrypted wire frame kind 'future_ctrl'/);
+
+    // 3. P2PBotBridge binds bot.on("error") cleanly without throwing
+    const bridge = new P2PBotBridge({ port: 0, host: "127.0.0.1" });
+    const bridgeEvents = [];
+    bridge._broadcast = (ev) => bridgeEvents.push(ev);
+    bridge._bindBotEvents(bot);
+    fakeDc.onmessage({ data: JSON.stringify({ kind: "future_ctrl", op: "ping3" }) });
+    assert.ok(
+      bridgeEvents.some((e) => e.event === "error" && /rejected unencrypted wire frame/.test(e.error)),
+      "P2PBotBridge must capture bot errors and broadcast error events"
+    );
+
+    // 4. HomeAssistantVoiceAssistant source binds bot.on("error") right after new P2PBot(...)
+    const haSrc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bot", "ha-assistant.mjs"),
+      "utf8"
+    );
+    const connectStart = haSrc.indexOf("async connectRoom(");
+    const connectEnd = haSrc.indexOf("async disconnectRoom(", connectStart);
+    assert.ok(connectStart > 0 && connectEnd > connectStart);
+    assert.match(
+      haSrc.slice(connectStart, connectEnd),
+      /bot\.on\("error",\s*\(err\)\s*=>/,
+      "HomeAssistantVoiceAssistant.connectRoom must register bot.on('error', ...)"
+    );
+
+    await bot.disconnect();
+  });
 });

@@ -174,7 +174,7 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 // Keep APP_VERSION strictly in sync with sw.js CACHE_NAME (`p2p-direct-shell-<APP_VERSION>`)
-export const APP_VERSION = "v42";
+export const APP_VERSION = "v43";
 export const APP_CACHE_PREFIX = "p2p-direct-shell-";
 export const APP_CACHE_NAME = `${APP_CACHE_PREFIX}${APP_VERSION}`;
 
@@ -3282,6 +3282,7 @@ export class P2PDirectApp {
     // Optional Elected Host Signaling state (1 peer listens on broker; others park once meshed)
     this.electedHostPeerId = null;
     this.signalingParkedForHost = false;
+    this.peerHopCapable = new Map(); // peerId -> boolean (false for legacy pre-v41 peers)
     this.peerHostCapable = new Map(); // peerId -> boolean (true if peer can connect to signaling)
     this.peerConnectedAt = new Map(); // peerId -> timestamp ms when P2P link opened
 
@@ -8384,6 +8385,7 @@ export class P2PDirectApp {
       logCount: this.logMessages.length,
       vcodec: this.getLocalVoiceCodec(),
       v2pcm: true,
+      phop: true,
       requestReply: Boolean(requestReply),
     });
   }
@@ -12320,6 +12322,7 @@ export class P2PDirectApp {
     this.peerHopMediated.clear();
     this.electedHostPeerId = null;
     this.signalingParkedForHost = false;
+    this.peerHopCapable.clear();
     this.peerHostCapable.clear();
     this.peerConnectedAt.clear();
     this.roomMyTag = null;
@@ -12489,7 +12492,47 @@ export class P2PDirectApp {
     return ids;
   }
 
+  _isPeerHopCapable(peerId) {
+    return this.peerHopCapable.get(peerId) !== false;
+  }
+
+  _recordPeerHopCapsFromSignal(msg) {
+    const pid = msg?.from;
+    if (!pid) return;
+    const supportsHop =
+      msg.phop === true || Array.isArray(msg.directPeers) || typeof msg.canHost === "boolean";
+    if (supportsHop) {
+      const prev = this.peerHopCapable.get(pid);
+      this.peerHopCapable.set(pid, true);
+      if (typeof msg.canHost === "boolean") {
+        this.peerHostCapable.set(pid, msg.canHost);
+      } else if (prev === false && this.peerHostCapable.get(pid) === false) {
+        this.peerHostCapable.delete(pid);
+      }
+      if (prev === false) {
+        const entry = this.directPeers.get(pid);
+        if (entry && !entry.superseded && entry.transport === "direct" && entry.dc?.readyState === "open") {
+          this._sendHopCtrlToDirectPeer(pid, {
+            op: "neighbors",
+            peers: this._getOpenDirectPeerIds(),
+            canHost: this._canSelfHostSignaling(),
+          });
+        }
+        this._retryBlockedPeersWithPeerHop();
+        this.reconcileHostSignalingRole();
+      }
+      return;
+    }
+    if (!this.peerHopCapable.has(pid)) {
+      this.peerHopCapable.set(pid, false);
+      if (!this.peerHostCapable.has(pid)) {
+        this.peerHostCapable.set(pid, false);
+      }
+    }
+  }
+
   _sendHopCtrlToDirectPeer(directPeerId, ctrlFields) {
+    if (!this._isPeerHopCapable(directPeerId)) return false;
     const entry = this.directPeers.get(directPeerId);
     if (!entry || entry.superseded || entry.transport !== "direct" || entry.dc?.readyState !== "open") {
       return false;
@@ -12511,6 +12554,7 @@ export class P2PDirectApp {
       canHost: this._canSelfHostSignaling(),
     });
     for (const pid of peers) {
+      if (!this._isPeerHopCapable(pid)) continue;
       const entry = this.directPeers.get(pid);
       if (entry && entry.dc?.readyState === "open") {
         try {
@@ -12532,6 +12576,10 @@ export class P2PDirectApp {
 
   _pickPeerHopMediators(targetPeerId, excludeMediators = null) {
     if (!this.status) return [];
+    const excluded = excludeMediators ? new Set(excludeMediators) : new Set();
+    for (const [pid, capable] of this.peerHopCapable.entries()) {
+      if (capable === false) excluded.add(pid);
+    }
     return selectPeerHopMediators({
       selfPeerId: this.status.peerId,
       targetPeerId,
@@ -12539,7 +12587,7 @@ export class P2PDirectApp {
       peerNeighbors: this.peerDirectNeighbors,
       indirectPeers: this.status.indirectPeers || [],
       botPeerIds: this._getPeerHopBotIds(),
-      excludeMediators,
+      excludeMediators: excluded,
     });
   }
 
@@ -12708,6 +12756,22 @@ export class P2PDirectApp {
     const selfId = this.status.peerId;
     const fromDirectId = fromDirectEntry.peerId;
 
+    const prevHopCapable = this.peerHopCapable.get(fromDirectId);
+    this.peerHopCapable.set(fromDirectId, true);
+    if (prevHopCapable === false) {
+      if (
+        this.peerHostCapable.get(fromDirectId) === false &&
+        !(hop.kind === "hop_ctrl" && hop.op === "neighbors" && typeof hop.canHost === "boolean")
+      ) {
+        this.peerHostCapable.delete(fromDirectId);
+      }
+      this._sendHopCtrlToDirectPeer(fromDirectId, {
+        op: "neighbors",
+        peers: this._getOpenDirectPeerIds(),
+        canHost: this._canSelfHostSignaling(),
+      });
+    }
+
     if (hop.kind === "hop_ctrl") {
       const op = String(hop.op || "");
       if (op === "neighbors") {
@@ -12768,6 +12832,15 @@ export class P2PDirectApp {
             from: dstId,
             to: srcId,
             reason: "no-direct-link",
+          });
+          return;
+        }
+        if (!this._isPeerHopCapable(dstId)) {
+          this._sendHopCtrlToDirectPeer(fromDirectId, {
+            op: "reject",
+            from: dstId,
+            to: srcId,
+            reason: "unsupported",
           });
           return;
         }
@@ -12903,6 +12976,7 @@ export class P2PDirectApp {
 
       // Mediator: anti-spoof + forward opaque E2EE envelope over direct link to `dstId`
       if (srcId !== fromDirectId || dstId === fromDirectId) return;
+      if (!this._isPeerHopCapable(dstId)) return;
       const dstEntry = this.directPeers.get(dstId);
       if (!dstEntry || dstEntry.superseded || dstEntry.transport !== "direct" || dstEntry.dc?.readyState !== "open") {
         return;
@@ -13361,6 +13435,7 @@ export class P2PDirectApp {
       relays: status.connectedUrls || [],
       vcodec: this.getLocalVoiceCodec(),
       v2pcm: true,
+      phop: true,
       reply: Boolean(requestReply),
       ts: Date.now(),
     });
@@ -13397,6 +13472,7 @@ export class P2PDirectApp {
       case "hello": {
         if (!msg.from || !msg.pk) return;
         this.recordPeerVoiceCodec(msg.from, msg.vcodec === "opus48" ? "opus48" : "adpcm16");
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         if (typeof msg.canHost === "boolean") {
@@ -13449,6 +13525,7 @@ export class P2PDirectApp {
         await this._ensureRoomMyTag();
         if (msg.from && msg.pk) {
           this.recordPeerVoiceCodec(msg.from, msg.vcodec === "opus48" ? "opus48" : "adpcm16");
+          this._recordPeerHopCapsFromSignal(msg);
           await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         }
         await this.acceptRoomOffer(msg);
@@ -13458,6 +13535,7 @@ export class P2PDirectApp {
       case "answer": {
         if (msg.from) {
           this.recordPeerVoiceCodec(msg.from, msg.vcodec === "opus48" ? "opus48" : "adpcm16");
+          this._recordPeerHopCapsFromSignal(msg);
         }
         await this.applyRoomAnswer(msg);
         break;
@@ -13480,6 +13558,7 @@ export class P2PDirectApp {
       case "relay-open": {
         if (!msg.from || !msg.pk) return;
         this.recordPeerVoiceCodec(msg.from, msg.vcodec === "opus48" ? "opus48" : "adpcm16");
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         const existing = this.directPeers.get(msg.from);
@@ -13515,6 +13594,7 @@ export class P2PDirectApp {
           relays: status?.connectedUrls || [],
           vcodec: this.getLocalVoiceCodec(),
           v2pcm: true,
+          phop: true,
         });
         await this.openRelayVirtualPeer(msg.from, msg.name || "Peer", msg.pk);
         break;
@@ -13523,6 +13603,7 @@ export class P2PDirectApp {
       case "relay-ack": {
         if (!msg.from || !msg.pk) return;
         this.recordPeerVoiceCodec(msg.from, msg.vcodec === "opus48" ? "opus48" : "adpcm16");
+        this._recordPeerHopCapsFromSignal(msg);
         await this._ensureRoomMyTag();
         await this._registerKnownRoomPeer(msg.from, msg.name, msg.pk, msg.relays);
         const pending = this.relayPendingOpens.get(msg.from);
@@ -13645,6 +13726,7 @@ export class P2PDirectApp {
         relays: status?.connectedUrls || [],
         vcodec: this.getLocalVoiceCodec(),
         v2pcm: true,
+        phop: true,
       });
     };
 
@@ -14420,6 +14502,7 @@ export class P2PDirectApp {
         relays: status?.connectedUrls || [],
         vcodec: this.getLocalVoiceCodec(),
         v2pcm: true,
+        phop: true,
         sdp: fullSdp,
       });
 
@@ -14566,6 +14649,7 @@ export class P2PDirectApp {
         relays: status?.connectedUrls || [],
         vcodec: this.getLocalVoiceCodec(),
         v2pcm: true,
+        phop: true,
         sdp: fullSdp,
       });
 
@@ -17697,6 +17781,7 @@ export class P2PDirectApp {
       if (isOwningPeer) {
         this.directPeers.delete(peerId);
         this.peerConnectedAt.delete(peerId);
+        this.peerHopCapable.delete(peerId);
         this.peerHostCapable.delete(peerId);
         if (this.voiceChannels.get(peerId) === peerEntry.voiceDc) {
           this.voiceChannels.delete(peerId);
@@ -17813,6 +17898,7 @@ export class P2PDirectApp {
     if (entry.bulkChunkAssemblies) entry.bulkChunkAssemblies.clear();
     this.directPeers.delete(peerId);
     this.peerConnectedAt.delete(peerId);
+    this.peerHopCapable.delete(peerId);
     this.peerHostCapable.delete(peerId);
     const vdc = this.voiceChannels.get(peerId);
     if (vdc) {

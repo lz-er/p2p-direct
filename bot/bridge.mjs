@@ -230,6 +230,11 @@ export class P2PBotBridge {
   }
 
   _bindBotEvents(bot) {
+    bot.on("error", (err) => {
+      const message = err?.message || String(err);
+      this.lastError = message;
+      this._broadcast({ event: "error", error: message });
+    });
     bot.on("message", (message) => this._broadcast({ event: "message", message }));
     bot.on("messageUpdate", (message) => this._broadcast({ event: "message_update", message }));
     bot.on("messageDelete", (ev) => this._broadcast({ event: "message_delete", ...ev }));

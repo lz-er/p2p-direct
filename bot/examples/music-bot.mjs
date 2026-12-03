@@ -177,6 +177,10 @@ bot.on("audioEnd", () => {
   }
 });
 
+bot.on("error", (err) => {
+  console.warn("[music-bot] Non-fatal error:", err?.message || String(err));
+});
+
 bot.on("ready", (info) => {
   console.log(`[music-bot] Online as "${info.authorName}" (${info.peerId}) in room "${info.room}"`);
   console.log("[music-bot] Type !demo, !play <file-or-url>, !join, !leave, or !np in chat.");

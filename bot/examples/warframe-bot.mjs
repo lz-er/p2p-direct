@@ -184,6 +184,10 @@ const bot = new P2PBot({
   relay: args.relay || undefined,
 });
 
+bot.on("error", (err) => {
+  console.warn("[warframe-bot] Non-fatal error:", err?.message || String(err));
+});
+
 bot.on("ready", (info) => {
   console.log(`[warframe-bot] Online as "${info.authorName}" (${info.peerId}) in room "${info.room}"`);
   console.log("[warframe-bot] Type !wf, !cetus, !fissures, !sortie, or !baro in chat.");
